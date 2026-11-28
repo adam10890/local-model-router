@@ -231,6 +231,13 @@ def _run_hermes_canary(
                 check=False,
                 stdin=subprocess.DEVNULL,
             )
+            if result.returncode != 0:
+                # Hermes -z runs the turn in a gateway; its logs say why a turn was lost.
+                for name in ("errors.log", "gateway.log"):
+                    log = home / "logs" / name
+                    if log.is_file():
+                        tail = log.read_text(encoding="utf-8", errors="replace")[-3000:]
+                        _debug(f"hermes {name}:\n{tail.replace(api_key, '<key>') if api_key else tail}")
     except subprocess.TimeoutExpired:
         return _unknown("client_canary_timeout")
     except OSError as exc:

@@ -4,4 +4,4 @@
 
 ### Changed
 
-- Canary launch errors now report `client_launch_failed` instead of sharing `client_canary_failed`, temp-folder cleanup errors (a client holding files open on Windows) no longer fail a canary, and `IMPERIUM_CANARY_DEBUG=1` prints a failed client's output tail or launch error to the console only — never to the JSON artifact.
+- Canary launch errors now report `client_launch_failed` instead of sharing `client_canary_failed`, temp-folder cleanup errors (a client holding files open on Windows) no longer fail a canary, and `IMPERIUM_CANARY_DEBUG=1` prints a failed client's output tail, launch error, or (Hermes) gateway log tail with the key redacted to the console only — never to the JSON artifact.

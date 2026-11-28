@@ -549,3 +549,23 @@ def test_canary_launch_errors_are_distinct_and_content_free(monkeypatch, capsys)
     assert result["reason_code"] == "client_launch_failed"
     assert "private" not in json.dumps(result)
     assert "PermissionError errno=13" in capsys.readouterr().err
+
+
+def test_hermes_failure_prints_gateway_log_tail_with_key_redacted(monkeypatch, capsys):
+    module = _script_module()
+    monkeypatch.setenv("IMPERIUM_CANARY_DEBUG", "1")
+
+    def run(args, **kwargs):
+        logs = Path(kwargs["env"]["HERMES_HOME"]) / "logs"
+        logs.mkdir()
+        (logs / "errors.log").write_text("Agent idle for 120s key=router-secret", encoding="utf-8")
+        return subprocess.CompletedProcess(args, 2, "", "")
+
+    result = module._run_hermes_canary(
+        "model:\n  base_url: http://x/v1\n", "http://y/v1", "http://y", "router-secret", 1,
+        which=lambda _n: "hermes", run=run, request_count=lambda *_a: 1,
+    )
+    err = capsys.readouterr().err
+    assert "Agent idle for 120s key=<key>" in err
+    assert "router-secret" not in err
+    assert result["reason_code"] == "client_canary_failed"
