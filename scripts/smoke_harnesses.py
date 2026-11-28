@@ -197,7 +197,9 @@ def _run_hermes_canary(
         return _unknown("setup_base_url_missing")
     before_count = request_count(router_base_url, api_key, "hermes", timeout)
     try:
-        with tempfile.TemporaryDirectory(prefix="imperium-hermes-canary-") as directory:
+        with tempfile.TemporaryDirectory(
+            prefix="imperium-hermes-canary-", ignore_cleanup_errors=True  # client may hold files open
+        ) as directory:
             root = Path(directory)
             home = root / "home"
             workspace = root / "workspace"
@@ -231,20 +233,29 @@ def _run_hermes_canary(
             )
     except subprocess.TimeoutExpired:
         return _unknown("client_canary_timeout")
-    except OSError:
-        return _unknown("client_canary_failed")
+    except OSError as exc:
+        return _launch_failed(exc)
     return _canary_outcome(
         result, before_count, lambda: request_count(router_base_url, api_key, "hermes", timeout)
     )
 
 
+def _debug(message: str) -> None:
+    """Console only (CI log), never the artifact: the fixed canary prompt carries no secrets."""
+    if os.environ.get("IMPERIUM_CANARY_DEBUG") == "1":
+        print(f"[DEBUG] {message}", file=sys.stderr)
+
+
+def _launch_failed(exc: OSError) -> dict:
+    _debug(f"client launch failed: {type(exc).__name__} errno={exc.errno} winerror={getattr(exc, 'winerror', None)}")
+    return _unknown("client_launch_failed")
+
+
 def _canary_outcome(result, before_count, count_after) -> dict:
     """Shared, content-free verdict: client exit, exact reply, router counter moved."""
-    if result.returncode != 0 and os.environ.get("IMPERIUM_CANARY_DEBUG") == "1":
-        # Console only (CI log), never the artifact: the fixed canary prompt carries no secrets.
-        tail = ((result.stdout or "")[-2000:] + "\n" + (result.stderr or "")[-4000:]).strip()
-        print(f"[DEBUG] client exit {result.returncode}:\n{tail}", file=sys.stderr)
     if result.returncode != 0:
+        tail = ((result.stdout or "")[-2000:] + "\n" + (result.stderr or "")[-4000:]).strip()
+        _debug(f"client exit {result.returncode}:\n{tail}")
         return _unknown("client_canary_failed")
     if _HERMES_CANARY_RESPONSE not in (result.stdout or ""):
         return _unknown("unexpected_response")
@@ -281,7 +292,9 @@ def _run_pi_canary(
         "models": [{"id": "local", "name": "Imperium canary"}],
     }}}
     try:
-        with tempfile.TemporaryDirectory(prefix="imperium-pi-canary-") as directory:
+        with tempfile.TemporaryDirectory(
+            prefix="imperium-pi-canary-", ignore_cleanup_errors=True  # client may hold files open
+        ) as directory:
             root = Path(directory)
             agent_dir = root / "agent"
             workspace = root / "workspace"
@@ -324,8 +337,8 @@ def _run_pi_canary(
             )
     except subprocess.TimeoutExpired:
         return _unknown("client_canary_timeout")
-    except OSError:
-        return _unknown("client_canary_failed")
+    except OSError as exc:
+        return _launch_failed(exc)
     return _canary_outcome(
         result, before_count, lambda: request_count(router_base_url, api_key, "pi", timeout)
     )

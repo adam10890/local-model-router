@@ -534,3 +534,18 @@ def test_canary_debug_prints_failed_client_output_to_console_only(monkeypatch, c
     assert "ValueError: context too small" in capsys.readouterr().err
     assert verdict["reason_code"] == "client_canary_failed"
     assert "context" not in json.dumps(verdict)
+
+
+def test_canary_launch_errors_are_distinct_and_content_free(monkeypatch, capsys):
+    module = _script_module()
+    monkeypatch.setenv("IMPERIUM_CANARY_DEBUG", "1")
+
+    def boom(*_a, **_k):
+        raise PermissionError(13, "private detail")
+
+    result = module._run_pi_canary(
+        "u", "r", "k", 1, which=lambda _n: "pi", run=boom, request_count=lambda *_a: 1
+    )
+    assert result["reason_code"] == "client_launch_failed"
+    assert "private" not in json.dumps(result)
+    assert "PermissionError errno=13" in capsys.readouterr().err
