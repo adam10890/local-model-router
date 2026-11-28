@@ -103,17 +103,17 @@ jobs:
           update-environment: false
       - name: Install Hermes client for the harness canary
         shell: pwsh
-        # Git clone + editable install: Hermes derives its version from git. A .cmd shim keeps
-        # the Hermes venv's python.exe off PATH for the remaining steps.
+        # Git clone + upstream's own locked install (uv.lock, editable): Hermes derives its
+        # version from git. A .cmd shim keeps the Hermes venv's python.exe off PATH afterwards.
         env:
           HERMES_PYTHON: ${{ steps.hermes-python.outputs.python-path }}
         run: |
           $HermesSrc = Join-Path $env:RUNNER_TEMP "hermes-agent"
-          $HermesVenv = Join-Path $env:RUNNER_TEMP "hermes-venv"
+          $HermesVenv = Join-Path $HermesSrc ".venv"
           $HermesShim = Join-Path $env:RUNNER_TEMP "hermes-shim"
           git clone --quiet --depth 1 --branch v0.23.5 https://github.com/NousResearch/hermes-agent $HermesSrc
-          & $env:HERMES_PYTHON -m venv $HermesVenv
-          & "$HermesVenv\Scripts\python.exe" -m pip install --quiet -e $HermesSrc
+          & $env:HERMES_PYTHON -m pip install --quiet uv==0.13.5  # upstream's pinned uv
+          & $env:HERMES_PYTHON -m uv sync --quiet --frozen --project $HermesSrc --python $env:HERMES_PYTHON
           if ($LASTEXITCODE -ne 0) { throw "Hermes install failed." }
           # --version takes a fast path; importing the real entry point catches missing deps.
           & "$HermesVenv\Scripts\python.exe" -c "import hermes_cli.main"
