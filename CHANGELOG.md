@@ -66,6 +66,53 @@ All notable changes to this project are documented here.
 
 ### Added
 
+- `GET /fleet/status` reports `compute.console_input_age_ms`, the milliseconds
+  since the last input in the active Windows console session. A verified `0`
+  stays `0`. `null` means the session or measurement could not be verified,
+  including an ambiguous tick pair in either direction across zero and a
+  console session that changes during the read. `last_tick=0` with
+  `now_tick=0xFFFFFFFF` stays `null`. A genuine short rollover stays numeric.
+  The snapshot stores that age only.
+- `GET /fleet/status` `tier_proposal` reports the tier change Imperium would
+  propose and the reason, in observation mode. Inputs are distinct fresh
+  hardware samples, a verified runtime compute tier when published, a
+  read-only ready-work source when configured, and managed reservations such
+  as a Studio lease. No demand source stays `demand_unknown`. A cached
+  snapshot does not count as a new stable sample. The five-second foreground
+  yield window is an observation assumption; ADR 0009 does not define it.
+  The router does not apply the proposal. Samples are ordered by
+  measurement time, so an older sample that arrives late does not hide a
+  newer foreground reading or advance promotion.
+- `GET /fleet/status` `workload_forecast` estimates a CPU, RAM, GPU, and
+  VRAM headroom range from bounded local statistics and can name
+  `stage_scoped_inputs`. Studio job intent and phase events are the first
+  signal. Game launch and long Hermes jobs are recognized only from a
+  verified signal. No signal stays `forecast_unknown`. Replay compares the
+  range with a later reading and reports an overly optimistic estimate and
+  its lead time. `observation_sources` names the configured readers and
+  stays `absent` when a reader is not wired. The forecast does not prepare
+  files, switch models, or dispatch work. A running phase adds only the
+  increase over its measured contribution. One replayed run, a single
+  recent run, and an expired signal stay unconfirmed. Usable preparation
+  lead is the observed interval after forecast time, and only when the
+  forecast names a preparation step. `slot_operation_snapshot` does not
+  supply Studio phase demand, so an unwired status stays `forecast_unknown`.
+  Usable preparation lead stops at the first verified resource-pressure
+  event. A prepare forecast whose free VRAM is still 20,000 MiB 600 seconds
+  later is a false alert and earns no usable lead. An isolated
+  `StudioLifecycle` can learn bounded renderer aggregates from a simulated
+  completion and feed a later intent. Prompt-id deduplication stays inside
+  the 32-attempt window. Terminal completion or failure closes only the
+  matching intent, so a finished job is not an upcoming forecast. An
+  isolated test drives ImperiumStudio `cmd_run` with the renderer and GPU
+  lease stubbed. The active Studio checkout is unchanged. The route does
+  not run `studio.py` or take the GPU lease.
+- Protected `POST /fleet/workload-events` accepts Studio intent, completion,
+  failure, and duplicate events from a separate local process. Delivery is
+  counted apart from learning. Unknown resource attribution does not enter
+  the learned history. `GET /fleet/status` `workload_events` reports the
+  accepted, learned, and duplicate counts. The package version for this
+  additive surface is `0.17.0`.
 - Optional `harness_pin_drift` configuration alert in `GET /ui/status`
   (`local_model_router/service/readiness.py`, `routes_setup.py`) surfacing
   pinned harness connections whose target model is not currently loaded or

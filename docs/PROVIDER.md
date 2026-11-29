@@ -76,10 +76,43 @@ does not enable fleet control or start, stop, repair, or reconfigure a server.
 It also returns an additive `compute` object with a Unix timestamp, per-GPU
 MiB/utilization/temperature fields, CPU utilization, and RAM totals in MiB.
 NVIDIA data comes from `nvidia-smi`; CPU and RAM data come from `psutil`.
-Snapshots are cached for five seconds and collected outside the ASGI event
-loop. If a probe fails, fleet status remains HTTP 200 and reports explicit
-unavailable values. Hardware telemetry is local to the router host; remote
-fleet hosts are not probed.
+`compute.console_input_age_ms` is the milliseconds since the last input event
+in the active Windows console session. `0` is a verified measurement. JSON
+`null` means the session or the reading could not be verified, including a
+non-Windows host, a service session, a session mismatch, a console change
+during the read, an ambiguous tick pair whose forward arc is not strictly shorter than the opposite arc (including last tick 0 and current tick `0xFFFFFFFF`), or an API failure. A
+genuine short rollover stays a short elapsed time. The field stores
+elapsed time only. `tier_proposal` is a separate observation (`mode: observe`)
+naming the tier change Imperium would propose and why. It uses distinct fresh
+hardware samples, a verified runtime compute tier when one has been published,
+a read-only ready-work demand source when one is configured, and existing
+managed reservations such as a Studio lease. With no demand source the reason
+is `demand_unknown`. A repeated read of a cached hardware snapshot does not
+count as another stable sample. Hardware samples are ordered by
+measurement time. A foreground input age of five seconds or less is an
+observation assumption for proposing yield; ADR 0009 sets the interactive
+promotion budget and does not define that release threshold.
+Missing or stale readings do not propose a promotion. The field does not
+load, stop, pin, or dispatch work. `workload_forecast` is another
+observation: a verified Studio intent or phase, game, or Hermes signal
+plus bounded local statistics can name a preparation step. Without that
+signal the reason is `forecast_unknown`. An announced phase adds its
+historical demand. A running phase adds only the increase over demand
+already attributed to it, and missing attribution keeps the measured
+baseline. The GPU lease snapshot is not that signal. Usable preparation lead reaches
+only the first later reading in the same workload that actually crosses the
+threatened reserve; unchanged free VRAM is a false preparation alert.
+`observation_sources` reports `studio_lifecycle` when an isolated Studio
+attempt boundary is connected, and `absent` for each reader that is not
+configured. A finished attempt is not an upcoming signal.
+`POST /fleet/workload-events` accepts a loopback bearer event from a
+separate process. `workload_events` reports delivery. A sample enters the
+learned history only when the event carries isolated measured demand.
+The forecast does not
+prepare files or change a model. Snapshots are cached for five seconds and
+collected outside the ASGI event loop. If a probe fails, fleet status remains
+HTTP 200 and reports explicit unavailable values. Hardware telemetry is local
+to the router host; remote fleet hosts are not probed.
 
 When opt-in fleet control has already initialized a managed slot,
 `GET /fleet/status` adds a safe `runtime` object to that slot. It contains

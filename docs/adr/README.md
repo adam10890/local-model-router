@@ -25,3 +25,4 @@
 | 0019 | [Acknowledge Studio jobs before acquiring the GPU lease](0019-acknowledge-studio-jobs-before-acquiring-the-gpu-lease.md) | Proposed | 2026-11-23 |
 | 0020 | [Isolate and schedule removal of legacy orchestrator API](0020-isolate-and-schedule-removal-of-legacy-orchestrator-api.md) | Proposed | 2026-11-23 |
 | 0021 | [Opt-in bounded request wait during Hermes GPU swap](0021-opt-in-bounded-request-wait-during-hermes-gpu-swap.md) | Proposed | 2026-11-23 |
+| 0022 | [Accept Studio workload events on the local fleet route](0022-accept-studio-workload-events-on-the-local-fleet-route.md) | Proposed | 2026-11-29 |

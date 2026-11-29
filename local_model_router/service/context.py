@@ -674,6 +674,11 @@ class RouterContext:
     cookbook_cache: Dict[str, Any] = field(default_factory=lambda: {"key": None, "at": 0.0, "report": None})
     status_seq: Dict[str, Any] = field(default_factory=lambda: {"generation": 0, "last_ready_at": None})
     shutdown_info: Dict[str, Optional[Dict[str, Any]]] = field(default_factory=lambda: {"first": None})
+    tier_samples: list = field(default_factory=list)
+    ready_demand_source: Any = None
+    workload_signal_source: Any = None
+    workload_stats: Any = None
+    studio_events: Any = None
 
     def bind(
         self,
@@ -745,6 +750,7 @@ class RouterContext:
                     "gpus": [],
                     "cpu": None,
                     "ram": None,
+                    "console_input_age_ms": None,
                 }
             self.compute_cache = (time.monotonic(), vram, compute)
             return vram, compute

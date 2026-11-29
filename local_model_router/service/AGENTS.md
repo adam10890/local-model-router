@@ -107,6 +107,45 @@ point: `__main__.py` (`python -m local_model_router`).
   (defaults 1 / 4). Other local targets use `local`; client identity and requested
   role cannot select a lane. Queue isolation does not reserve CPU/GPU resources
   or preempt running work. `/fleet/status` exposes both queues.
+- `GET /fleet/status` `compute.console_input_age_ms` is the elapsed milliseconds
+  since the last input in the active Windows console session. `0` is a verified
+  reading. `null` means the session or measurement could not be verified. The
+  snapshot stores that age only.
+- `GET /fleet/status` `tier_proposal` is an observation (`mode: observe`).
+  It names a proposed tier change and a reason from distinct fresh readings,
+  a verified runtime `compute_tier` when `set_runtime_slot` published
+  `warm_weak` or `hot_strong`, a read-only `ready_demand_source` when one is
+  configured, and existing managed reservations. No source keeps
+  `demand_unknown`. A cached hardware snapshot does not add a stability
+  sample. It does not load, stop, pin, or dispatch work. Missing or stale
+  readings do not propose a promotion. Samples are ordered by measurement
+  time, so a late older sample cannot hide a newer foreground reading. The
+  five-second foreground yield window is an observation assumption; ADR
+  0009 does not define it.
+- `GET /fleet/status` `workload_forecast` is a separate observation. It
+  estimates CPU, RAM, GPU, and VRAM headroom from a verified workload
+  signal plus bounded local statistics, and it can name
+  `stage_scoped_inputs`. It does not prepare files, switch models, or
+  dispatch work. No signal stays `forecast_unknown`.
+- `GET /fleet/status` `observation_sources` names the live readers:
+  `runtime_slot` for a published compute tier, `ready_demand_source` for
+  ready work, `slot_operation_snapshot` for a Studio lease, and
+  `workload_signal_source` for a generic signal, or `studio_lifecycle` for
+  the isolated Studio attempt boundary.
+  An unconfigured reader is `absent`. Profile names are not a tier source.
+  `publish_hermes_gpu` does not publish `compute_tier`. A Studio GPU lease
+  is only `lease_reason` on `slot_operation_snapshot`. That snapshot's
+  `phase` is the slot operation. It does not carry a Studio media phase,
+  advance notice, completion time, or resource demand, so a live status
+  with no `workload_signal_source` stays `forecast_unknown`. An isolated
+  `StudioLifecycle` may supply `studio_lifecycle` and its bounded aggregates.
+  Terminal completion or failure clears only that attempt, so a finished
+  job stays `forecast_unknown`. `POST /fleet/workload-events` is the
+  loopback bearer path a separate process uses for intent, completion,
+  failure, and duplicate delivery. `workload_events` counts accepted,
+  learned, and duplicate deliveries. Unknown attribution is accepted and
+  does not enter the learned history. The route does not call `studio.py`
+  or borrow the GPU.
 - Chat lifecycle is `Normalize -> Resolve Target -> Admission -> Forward ->
   Finalize`. New request records finish once as `completed`, `failed`, or
   `rejected`, and only the lane actually acquired may be released. Streaming
