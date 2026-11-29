@@ -954,6 +954,70 @@ def test_cmd_run_failure_closes_that_attempt_without_an_aggregate(tmp_path, monk
     manager_cls._instance = None
 
 
+def test_workload_events_require_configured_bearer_and_reject_bad_types(tmp_path, monkeypatch):
+    monkeypatch.delenv("A0_LMM_ROUTER_API_KEY", raising=False)
+    open_client, _store, manager_cls = _make_client(tmp_path, monkeypatch)
+    assert open_client.get("/fleet/status").status_code == 200
+    denied = open_client.post(
+        "/fleet/workload-events",
+        json={"kind": "intent", "job_id": "job-1", "at": 1_000_000},
+    )
+    assert denied.status_code == 401
+    assert open_client.get("/fleet/status").json()["workload_events"]["accepted"] == 0
+    manager_cls._instance = None
+
+    monkeypatch.setenv("A0_LMM_ROUTER_API_KEY", "tier-key")
+    client, _store, manager_cls = _make_client(tmp_path, monkeypatch)
+    headers = {"Authorization": "Bearer tier-key"}
+    assert client.get("/fleet/status").status_code == 401
+    missing = client.post(
+        "/fleet/workload-events",
+        json={"kind": "intent", "job_id": "job-1", "at": 1_000_000},
+    )
+    assert missing.status_code == 401
+    bad_type = client.post(
+        "/fleet/workload-events",
+        headers=headers,
+        json={"kind": "intent", "job_id": "job-1", "at": "now"},
+    )
+    assert bad_type.status_code == 400
+    assert bad_type.json()["delivered"] is False
+    assert client.get("/fleet/status", headers=headers).json()["workload_events"]["accepted"] == 0
+
+    assert client.post(
+        "/fleet/workload-events",
+        headers=headers,
+        json={"kind": "intent", "job_id": "job-1", "at": 1_000_000},
+    ).status_code == 200
+    assert client.post(
+        "/fleet/workload-events",
+        headers=headers,
+        json={"kind": "failure", "job_id": "job-1", "at": 1_000_001},
+    ).status_code == 200
+    completion = client.post(
+        "/fleet/workload-events",
+        headers=headers,
+        json={
+            "kind": "completion",
+            "job_id": "job-1",
+            "prompt_id": "prompt-1",
+            "at": 1_000_002,
+            "isolated": True,
+            "cpu_pct": 20,
+            "ram_mb": 4000,
+            "gpu_pct": 70,
+            "vram_mb": 12000,
+        },
+    )
+    assert completion.status_code == 200
+    assert completion.json()["learned"] is False
+    assert completion.json()["duplicate"] is True
+    status = client.get("/fleet/status", headers=headers).json()
+    assert status["workload_events"]["learned"] == 0
+    assert status["workload_forecast"]["reason"] == "forecast_unknown"
+    manager_cls._instance = None
+
+
 def test_workload_events_cross_two_processes(tmp_path):
     import json
     import socket

@@ -106,7 +106,11 @@ threatened reserve; unchanged free VRAM is a false preparation alert.
 attempt boundary is connected, and `absent` for each reader that is not
 configured. A finished attempt is not an upcoming signal.
 `POST /fleet/workload-events` accepts a loopback bearer event from a
-separate process. `workload_events` reports delivery. A sample enters the
+separate process. The route rejects the write when the bearer key is
+missing or the router has no key configured. Other fleet routes keep
+their existing authentication. An invalid event field type is rejected.
+A completion after a recorded failure does not enter the learned history.
+`workload_events` reports delivery. A sample enters the
 learned history only when the event carries isolated measured demand.
 The forecast does not
 prepare files or change a model. Snapshots are cached for five seconds and

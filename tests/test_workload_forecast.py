@@ -552,3 +552,30 @@ def test_event_delivery_is_separate_from_measured_learning():
     assert lifecycle.delivery_report() == {"accepted": 2, "learned": 0, "duplicates": 1}
     assert lifecycle.stats.phase_summary("studio", "render", NOW + 3) is None
     assert "do not store this prompt" not in str(lifecycle.stats.export_state())
+
+
+def test_invalid_event_types_and_completion_after_failure_do_not_learn():
+    lifecycle = StudioLifecycle()
+    rejected = lifecycle.accept_event({"kind": "intent", "job_id": "job-1", "at": "now"})
+    assert rejected == {"delivered": False, "learned": False, "duplicate": False, "reason": "rejected"}
+    assert lifecycle.delivery_report() == {"accepted": 0, "learned": 0, "duplicates": 0}
+    assert lifecycle() is None
+
+    assert lifecycle.accept_event({"kind": "intent", "job_id": "job-1", "at": NOW})["reason"] == "intent"
+    assert lifecycle.accept_event({"kind": "failure", "job_id": "job-1", "at": NOW + 1})["reason"] == "failure"
+    completion = lifecycle.accept_event(
+        {
+            "kind": "completion",
+            "job_id": "job-1",
+            "prompt_id": "prompt-1",
+            "at": NOW + 2,
+            "isolated": True,
+            "cpu_pct": 20,
+            "ram_mb": 4_000,
+            "gpu_pct": 70,
+            "vram_mb": 12_000,
+        }
+    )
+    assert completion == {"delivered": True, "learned": False, "duplicate": True, "reason": "duplicate"}
+    assert lifecycle.delivery_report()["learned"] == 0
+    assert lifecycle.stats.phase_summary("studio", "render", NOW + 3) is None

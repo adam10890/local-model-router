@@ -140,12 +140,17 @@ point: `__main__.py` (`python -m local_model_router`).
   with no `workload_signal_source` stays `forecast_unknown`. An isolated
   `StudioLifecycle` may supply `studio_lifecycle` and its bounded aggregates.
   Terminal completion or failure clears only that attempt, so a finished
-  job stays `forecast_unknown`. `POST /fleet/workload-events` is the
+  job stays `forecast_unknown`.   `POST /fleet/workload-events` is the
   loopback bearer path a separate process uses for intent, completion,
-  failure, and duplicate delivery. `workload_events` counts accepted,
-  learned, and duplicate deliveries. Unknown attribution is accepted and
-  does not enter the learned history. The route does not call `studio.py`
-  or borrow the GPU.
+  failure, and duplicate delivery. The route rejects the write when the
+  bearer key is missing or the router has no key configured. Other fleet
+  routes keep their existing authentication. An invalid event field type
+  is a 4xx response and is not stored. A completion after a recorded
+  failure for the same attempt is a duplicate and does not enter the
+  learned history. `workload_events` counts accepted, learned, and
+  duplicate deliveries. Unknown attribution is accepted and does not
+  enter the learned history. The route does not call `studio.py` or
+  borrow the GPU.
 - Chat lifecycle is `Normalize -> Resolve Target -> Admission -> Forward ->
   Finalize`. New request records finish once as `completed`, `failed`, or
   `rejected`, and only the lane actually acquired may be released. Streaming

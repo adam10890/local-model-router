@@ -63,8 +63,10 @@ async health checks.
   verified resource-pressure event in that workload and forecast window. A
   prepare forecast followed by unchanged free VRAM is a false alert. A
   finished Studio attempt is not an upcoming signal. Prompt-id dedup stays
-  inside the 32-attempt window. An event can be delivered without becoming
+  inside the 32-attempt window.   An event can be delivered without becoming
   a learned sample. Unknown resource attribution stays out of the history.
+  A wrong field type is rejected. A completion after a recorded failure
+  does not enter the history.
   The helper does not prepare files or dispatch work.
 
 ## Work Guidance

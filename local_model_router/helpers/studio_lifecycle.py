@@ -56,14 +56,22 @@ class StudioLifecycle:
         job_id = event.get("job_id")
         if kind not in {"intent", "completion", "failure"} or not isinstance(job_id, str):
             return _event_result(False, False, False, "rejected")
-        at = _event_time(event.get("at"))
+        if _invalid_event_types(event):
+            return _event_result(False, False, False, "rejected")
+        at = float(event["at"]) if "at" in event else time.time()
+        if kind == "completion":
+            prompt_id = event.get("prompt_id")
+            if not isinstance(prompt_id, str) or _ID.fullmatch(prompt_id) is None:
+                return _event_result(False, False, False, "rejected")
+            if job_id in self._failed:
+                self._delivery["duplicates"] += 1
+                return _event_result(True, False, True, "duplicate")
         if kind == "intent":
             if self._open_job == job_id and self._open is not None:
                 self._delivery["duplicates"] += 1
                 return _event_result(True, False, True, "duplicate")
-            notice = event.get("advance_notice_s")
-            if isinstance(notice, bool) or not isinstance(notice, (int, float)):
-                notice = None
+            raw_notice = event.get("advance_notice_s")
+            notice = None if raw_notice is None else float(raw_notice)
             if self.note_intent(job_id, at=at, advance_notice_s=notice) is None:
                 return _event_result(False, False, False, "rejected")
             self._delivery["accepted"] += 1
@@ -80,7 +88,7 @@ class StudioLifecycle:
             self._delivery["accepted"] += 1
             return _event_result(True, False, False, "failure")
         prompt_id = event.get("prompt_id")
-        if job_id not in self._attempts or not isinstance(prompt_id, str) or _ID.fullmatch(prompt_id) is None:
+        if not isinstance(prompt_id, str) or job_id not in self._attempts:
             return _event_result(False, False, False, "rejected")
         if job_id in self._done or prompt_id in self._prompts:
             self.note_completion(
@@ -138,6 +146,9 @@ class StudioLifecycle:
     ) -> bool:
         """Record one verified completion. A replay inside the window does not count."""
         if job_id not in self._attempts or _ID.fullmatch(prompt_id) is None:
+            return False
+        if job_id in self._failed:
+            self._close_open(job_id)
             return False
         if job_id in self._done or prompt_id in self._prompts:
             self._close_open(job_id)
@@ -244,10 +255,22 @@ def _event_result(delivered: bool, learned: bool, duplicate: bool, reason: str) 
     }
 
 
-def _event_time(value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return time.time()
-    return float(value)
+def _invalid_event_types(event: Mapping[str, Any]) -> bool:
+    if "at" in event and not _number(event.get("at")):
+        return True
+    if "advance_notice_s" in event and event.get("advance_notice_s") is not None and not _number(event.get("advance_notice_s")):
+        return True
+    if "phase" in event and not isinstance(event.get("phase"), str):
+        return True
+    if "prompt_id" in event and not isinstance(event.get("prompt_id"), str):
+        return True
+    if "isolated" in event and not isinstance(event.get("isolated"), bool):
+        return True
+    return any(key in event and not _number(event.get(key)) for key in ("cpu_pct", "ram_mb", "gpu_pct", "vram_mb"))
+
+
+def _number(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float))
 
 
 def _verified_completion(result: object) -> bool:

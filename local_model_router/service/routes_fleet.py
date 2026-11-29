@@ -309,7 +309,16 @@ def _workload_readers(ctx: RouterContext) -> tuple[Any, Any, dict[str, int]]:
 
 
 async def fleet_workload_event(ctx: RouterContext, request: Request) -> Response:
-    """Accept one local Studio event. The body is not logged or returned."""
+    """Accept one local Studio event. The body is not logged or returned.
+
+    This route requires a configured bearer key. Other fleet routes stay open
+    when no key is configured.
+    """
+    if not ctx.api_key or not _authorized(request, ctx.api_key):
+        return JSONResponse(
+            {"error": "unauthorized", "detail": "missing or invalid bearer token"},
+            status_code=401,
+        )
     host = request.client.host if request.client else ""
     if host not in _LOCAL_CLIENTS:
         return JSONResponse(
