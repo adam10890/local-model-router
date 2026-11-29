@@ -147,7 +147,8 @@ point: `__main__.py` (`python -m local_model_router`).
   routes keep their existing authentication. An invalid event field type
   is a 4xx response and is not stored. A completion after a recorded
   failure for the same attempt is a duplicate and does not enter the
-  learned history. `workload_events` counts accepted, learned, and
+  learned history. A replayed intent for a retained failed or completed
+  attempt is a duplicate and leaves the newer open intent in place. `workload_events` counts accepted, learned, and
   duplicate deliveries. Unknown attribution is accepted and does not
   enter the learned history. The route does not call `studio.py` or
   borrow the GPU.

@@ -16,7 +16,7 @@ The fleet HTTP surface already authenticates with the bearer key and can bind on
 
 ## Decision
 
-We will accept Studio workload events on protected `POST /fleet/workload-events` from a loopback client using the existing bearer key. The route rejects the write when that key is absent from the request or not configured on the router. Other fleet routes keep their existing authentication. An event field with the wrong JSON type is rejected and stored nowhere. A completion after a recorded failure for the same attempt does not enter the learned history. The event kinds are intent, completion, failure, and a duplicate of one of those. Delivery is reported separately from learning. A completion enters the learned history only when it carries isolated measured CPU, RAM, GPU, and VRAM demand. Unknown attribution is delivered and stays out of that history. The response and `GET /fleet/status` `workload_events` expose accepted, learned, and duplicate counts. They do not echo prompt text, paths, or window titles.
+We will accept Studio workload events on protected `POST /fleet/workload-events` from a loopback client using the existing bearer key. The route rejects the write when that key is absent from the request or not configured on the router. Other fleet routes keep their existing authentication. An event field with the wrong JSON type is rejected and stored nowhere. A completion after a recorded failure for the same attempt does not enter the learned history. A replayed intent for an attempt that is still retained as failed or completed is a duplicate and leaves the newer open intent in place. The event kinds are intent, completion, failure, and a duplicate of one of those. Delivery is reported separately from learning. A completion enters the learned history only when it carries isolated measured CPU, RAM, GPU, and VRAM demand. Unknown attribution is delivered and stays out of that history. The response and `GET /fleet/status` `workload_events` expose accepted, learned, and duplicate counts. They do not echo prompt text, paths, or window titles.
 
 Studio posts the event best-effort and continues the render when the post fails. This path does not acquire the GPU lease, stop a slot, or change a pin.
 
@@ -38,3 +38,4 @@ Compliance: hermetic tests cover the four deliveries, the unknown-attribution ca
 |---|---|---|---|
 | 0.1 | 2026-11-29 | cursor | Initial proposal |
 | 0.2 | 2026-11-29 | cursor | Require a configured bearer key, reject invalid field types, and keep a recorded failure terminal |
+| 0.3 | 2026-11-29 | cursor | Count a replayed intent for a retained failed or completed attempt as a duplicate |

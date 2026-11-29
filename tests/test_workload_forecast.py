@@ -579,3 +579,44 @@ def test_invalid_event_types_and_completion_after_failure_do_not_learn():
     assert completion == {"delivered": True, "learned": False, "duplicate": True, "reason": "duplicate"}
     assert lifecycle.delivery_report()["learned"] == 0
     assert lifecycle.stats.phase_summary("studio", "render", NOW + 3) is None
+
+
+def test_replayed_terminal_intent_leaves_the_new_intent_active():
+    failed = StudioLifecycle()
+    assert failed.accept_event({"kind": "intent", "job_id": "job-old", "at": NOW})["reason"] == "intent"
+    assert failed.accept_event({"kind": "failure", "job_id": "job-old", "at": NOW + 1})["reason"] == "failure"
+    assert failed.accept_event(
+        {"kind": "intent", "job_id": "job-new", "at": NOW + 2, "advance_notice_s": 15}
+    )["reason"] == "intent"
+    active = failed()
+    replay = failed.accept_event({"kind": "intent", "job_id": "job-old", "at": NOW + 3})
+    assert replay == {"delivered": True, "learned": False, "duplicate": True, "reason": "duplicate"}
+    assert failed() is active
+    assert active is not None and active.observed_at == NOW + 2
+    assert failed.note_intent("job-old", at=NOW + 4) is None
+    assert failed() is active
+    assert failed.delivery_report() == {"accepted": 3, "learned": 0, "duplicates": 1}
+
+    completed = StudioLifecycle()
+    assert completed.accept_event({"kind": "intent", "job_id": "job-old", "at": NOW})["reason"] == "intent"
+    learned = completed.accept_event(
+        {
+            "kind": "completion",
+            "job_id": "job-old",
+            "prompt_id": "prompt-old",
+            "at": NOW + 1,
+            "isolated": True,
+            **_DEMAND,
+        }
+    )
+    assert learned["learned"] is True
+    assert completed.accept_event({"kind": "intent", "job_id": "job-new", "at": NOW + 2})["reason"] == "intent"
+    active = completed()
+    replay = completed.accept_event({"kind": "intent", "job_id": "job-old", "at": NOW + 3})
+    assert replay == {"delivered": True, "learned": False, "duplicate": True, "reason": "duplicate"}
+    assert completed() is active
+    assert active is not None and active.observed_at == NOW + 2
+    assert completed.note_intent("job-old", at=NOW + 4) is None
+    assert completed() is active
+    assert completed.stats.phase_summary("studio", "render", NOW + 4)["runs"] == 1
+    assert completed.delivery_report() == {"accepted": 3, "learned": 1, "duplicates": 1}

@@ -67,7 +67,9 @@ class StudioLifecycle:
                 self._delivery["duplicates"] += 1
                 return _event_result(True, False, True, "duplicate")
         if kind == "intent":
-            if self._open_job == job_id and self._open is not None:
+            if job_id in self._failed or job_id in self._done or (
+                self._open_job == job_id and self._open is not None
+            ):
                 self._delivery["duplicates"] += 1
                 return _event_result(True, False, True, "duplicate")
             raw_notice = event.get("advance_notice_s")
@@ -126,7 +128,7 @@ class StudioLifecycle:
         at: float,
         advance_notice_s: float | None = None,
     ) -> WorkloadSignal | None:
-        if _ID.fullmatch(job_id) is None:
+        if _ID.fullmatch(job_id) is None or job_id in self._failed or job_id in self._done:
             return None
         signal = WorkloadSignal("studio", RENDER_PHASE, at, "intent", advance_notice_s)
         self._attempts[job_id] = {"prompt_id": None, "attribution": "unknown"}

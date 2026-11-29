@@ -66,7 +66,8 @@ async health checks.
   inside the 32-attempt window.   An event can be delivered without becoming
   a learned sample. Unknown resource attribution stays out of the history.
   A wrong field type is rejected. A completion after a recorded failure
-  does not enter the history.
+  does not enter the history. A replayed intent for a retained failed or
+  completed attempt is a duplicate and leaves the newer open intent in place.
   The helper does not prepare files or dispatch work.
 
 ## Work Guidance

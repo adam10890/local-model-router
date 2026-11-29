@@ -110,6 +110,8 @@ separate process. The route rejects the write when the bearer key is
 missing or the router has no key configured. Other fleet routes keep
 their existing authentication. An invalid event field type is rejected.
 A completion after a recorded failure does not enter the learned history.
+A replayed intent for a retained failed or completed attempt is a duplicate
+and leaves the newer open intent in place.
 `workload_events` reports delivery. A sample enters the
 learned history only when the event carries isolated measured demand.
 The forecast does not

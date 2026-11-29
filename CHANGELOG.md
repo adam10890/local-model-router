@@ -115,8 +115,9 @@ All notable changes to this project are documented here.
   additive surface is `0.17.0`. The workload-event route rejects a write
   when the bearer key is missing or unconfigured, returns 4xx for an
   invalid event field type, and does not learn a completion after a
-  recorded failure of the same attempt. Other fleet routes keep their
-  existing authentication.
+  recorded failure of the same attempt. A replayed intent for a retained
+  failed or completed attempt is a duplicate and leaves the newer open
+  intent in place. Other fleet routes keep their existing authentication.
 - Optional `harness_pin_drift` configuration alert in `GET /ui/status`
   (`local_model_router/service/readiness.py`, `routes_setup.py`) surfacing
   pinned harness connections whose target model is not currently loaded or
