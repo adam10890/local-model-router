@@ -15,6 +15,15 @@ from starlette.routing import Route
 from local_model_router.a2a.card import agent_card, skill_ids
 from local_model_router.execution import InventorySnapshot, PlanRequest, build_plan
 from local_model_router.helpers import budget_engine
+from local_model_router.helpers.llama_cpp_manager import BackendManager
+from local_model_router.helpers.tier_observation import (
+    observation_sources,
+    proposal_for_status,
+    read_ready_demand,
+    reading_from_compute,
+    reservations_from_manager,
+)
+from local_model_router.helpers.workload_forecast import forecast_headroom, read_workload_signal
 from local_model_router.routing.aliases import public_aliases
 from local_model_router.routing.catalog import apply_evaluation_hints, build_slot_candidates
 from .agent_library import (
@@ -105,6 +114,13 @@ async def fleet_status(ctx: RouterContext, request: Request) -> JSONResponse:
         managed = managed_slots.get(str(slot.get("id") or ""))
         if managed:
             slot["runtime"] = {field: managed.get(field) for field in runtime_fields}
+    observed_at = time.time()
+    signal_source, stats, event_report = _workload_readers(ctx)
+    manager = ctx.shared_manager if ctx.shared_manager is not None else BackendManager._instance
+    reservations = reservations_from_manager(
+        manager,
+        [str(slot.get("id") or "") for slot in slots if slot.get("id")],
+    )
     return JSONResponse(
         {
             "ok": True,
@@ -137,6 +153,28 @@ async def fleet_status(ctx: RouterContext, request: Request) -> JSONResponse:
             "requests": request_summary,
             "vram": vram,
             "compute": compute,
+            "tier_proposal": proposal_for_status(
+                compute,
+                now=observed_at,
+                samples=ctx.tier_samples,
+                current_tier=ctx.observer.verified_compute_tier(),
+                demand=read_ready_demand(ctx.ready_demand_source),
+                reservations=reservations,
+            ),
+            "workload_forecast": forecast_headroom(
+                reading_from_compute(compute),
+                signal=read_workload_signal(signal_source),
+                stats=stats,
+                reservations=reservations,
+                now=observed_at,
+            ),
+            "workload_events": event_report,
+            "observation_sources": observation_sources(
+                tier_source=ctx.observer.compute_tier_source(),
+                demand_source=ctx.ready_demand_source,
+                manager=manager,
+                signal_source=signal_source,
+            ),
             "slots": slots,
             "model_residency": snapshot,
             "context_windows": context_windows,
@@ -250,6 +288,60 @@ async def cookbook(ctx: RouterContext, request: Request) -> JSONResponse:
     report["ok"] = True
     ctx.cookbook_cache.update({"key": models_dir, "at": now, "report": report})
     return JSONResponse(report)
+
+
+_LOCAL_CLIENTS = {"127.0.0.1", "::1", "localhost", "testclient"}
+_EMPTY_EVENTS = {"accepted": 0, "learned": 0, "duplicates": 0}
+
+
+def _workload_readers(ctx: RouterContext) -> tuple[Any, Any, dict[str, int]]:
+    """Prefer an explicit test source. Otherwise use delivered Studio events."""
+    events = ctx.studio_events
+    report = events.delivery_report() if hasattr(events, "delivery_report") else dict(_EMPTY_EVENTS)
+    explicit = ctx.workload_signal_source
+    if explicit is not None:
+        if hasattr(explicit, "delivery_report"):
+            report = explicit.delivery_report()
+        return explicit, ctx.workload_stats, report
+    if report["accepted"] > 0:
+        return events, getattr(events, "stats", None), report
+    return None, ctx.workload_stats, report
+
+
+async def fleet_workload_event(ctx: RouterContext, request: Request) -> Response:
+    """Accept one local Studio event. The body is not logged or returned.
+
+    This route requires a configured bearer key. Other fleet routes stay open
+    when no key is configured.
+    """
+    if not ctx.api_key or not _authorized(request, ctx.api_key):
+        return JSONResponse(
+            {"error": "unauthorized", "detail": "missing or invalid bearer token"},
+            status_code=401,
+        )
+    host = request.client.host if request.client else ""
+    if host not in _LOCAL_CLIENTS:
+        return JSONResponse(
+            {"ok": False, "delivered": False, "learned": False, "duplicate": False, "reason": "loopback_only"},
+            status_code=403,
+        )
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    if not isinstance(body, dict):
+        return JSONResponse(
+            {"ok": False, "delivered": False, "learned": False, "duplicate": False, "reason": "rejected"},
+            status_code=400,
+        )
+    events = ctx.studio_events
+    if events is None:
+        from local_model_router.helpers.studio_lifecycle import StudioLifecycle
+
+        events = StudioLifecycle()
+        ctx.studio_events = events
+    result = events.accept_event(body)
+    return JSONResponse({"ok": result["delivered"], **result}, status_code=200 if result["delivered"] else 400)
 
 
 async def fleet_slot_start(ctx: RouterContext, request: Request) -> Response:
@@ -682,6 +774,7 @@ def build_fleet_routes(ctx: RouterContext) -> list[Route]:
         Route("/routing/preview", ctx.protected(ctx.bind(routing_preview))),
         Route("/health/slots", ctx.protected(ctx.bind(health_slots))),
         Route("/fleet/status", ctx.protected(ctx.bind(fleet_status))),
+        Route("/fleet/workload-events", ctx.protected(ctx.bind(fleet_workload_event)), methods=["POST"]),
         Route("/fleet/agents", ctx.protected(ctx.bind(fleet_agents))),
         Route("/fleet/agents/register", ctx.protected(ctx.bind(fleet_agents_register)), methods=["POST"]),
         Route("/fleet/start", ctx.protected(control_gated(ctx, ctx.bind(fleet_start_all))), methods=["POST"]),

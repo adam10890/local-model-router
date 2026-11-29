@@ -22,6 +22,7 @@ from local_model_router.disclosure import (
 from local_model_router.execution import load_execution_catalog
 from local_model_router.harnesses import HarnessProfiles
 from local_model_router.helpers.compute_monitor import scan_hardware
+from local_model_router.helpers.studio_lifecycle import StudioLifecycle
 from local_model_router.setup import SetupEngine
 from local_model_router.upstreams.registry import load_upstreams
 from .agent_library import (
@@ -229,6 +230,7 @@ def create_app(
         http_client=http_client,
         models_fetch=models_fetch,
     )
+    ctx.studio_events = StudioLifecycle()
     ctx.intent_handler = RoutingIntentHandler(
         observer,
         upstream_rows_fn=lambda: [upstream.describe() for upstream in ctx.upstreams],

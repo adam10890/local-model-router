@@ -169,10 +169,21 @@ commitments in מעקב אדם, Hermes owns execution records and delivery, Stud
 owns renderer attempts, and Imperium owns admission and GPU ownership.
 
 - **Detail:** [`prd/hermes-chat-during-studio.md`](prd/hermes-chat-during-studio.md)
+- **Work plan:** [Foreground compute and task continuation](foreground-compute-work-plan.md).
 - **Status:** queued — task ownership is settled by ADR-0017 (commitments in
   מעקב אדם, execution in Hermes Kanban). Stage 1 runs under Q4. Stages 2–5
   are gated on beta stability and the Proposed ADRs for the standby route.
 - **Slug:** `hermes-chat-during-studio`
+- **Folds in** (2026-11-29) — Imperium owns the foreground-aware tier policy and
+  the wake-up for eligible open work after verified readiness. Start in observation
+  mode with the reason for each proposed change. Hermes checks and claims eligible
+  execution steps and resumes from the task page linked to the commitment ID.
+  A trusted runtime AGENTS.md that Imperium makes available in the executor workspace
+  maps each supported step to the registered capability and its requirements.
+  The executor checks tool availability and permissions before use. Prove with
+  a synthetic task that Imperium triggers the check, Hermes loads the intended
+  AGENTS.md and resumes the eligible step once across a repeated readiness notice.
+  Review ADRs 0004, 0010 and 0015 before enabling automatic changes.
 
 ## Open questions
 

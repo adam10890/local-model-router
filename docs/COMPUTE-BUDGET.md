@@ -91,7 +91,8 @@ math described above; if `codex` has no declared limits either, its status is
 ## `GET /compute/budget`
 
 Returns local hardware headroom plus every enabled-or-limited provider's
-budget:
+budget. `local` is the fleet-status compute snapshot, including
+`console_input_age_ms` (`0` is verified; `null` is unverified):
 
 ```json
 {
@@ -101,7 +102,8 @@ budget:
     "timestamp": 1732000000.0,
     "gpus": [{"id": 0, "name": "RTX 4090", "total_vram_mb": 24564, "used_vram_mb": 6000, "free_vram_mb": 18564, "utilization_pct": 12.0, "temperature_c": 52.0}],
     "cpu": {"utilization_pct": 8.4},
-    "ram": {"total_mb": 65536, "used_mb": 20480, "available_mb": 45056, "utilization_pct": 31.3}
+    "ram": {"total_mb": 65536, "used_mb": 20480, "available_mb": 45056, "utilization_pct": 31.3},
+    "console_input_age_ms": null
   },
   "providers": [
     {
