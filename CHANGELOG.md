@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- OpenCode harness profile: `conf/harnesses.yaml` gains `opencode`, routed at
+  `/harnesses/opencode/v1`, and its setup manifest emits an OpenCode V2
+  `opencode.jsonc` provider (`imperium/local`, key from `{env:ROUTER_API_KEY}`)
+  with a V1 snippet for 1.x pins. Lets OpenCode and runtimes that drive it
+  (e.g. Harness2) run on the local fleet.
+
 ### Changed
 
 - Managed Windows `llama.cpp` runtime pin updated to `b12359`, the rolling binary

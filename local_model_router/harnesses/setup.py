@@ -76,6 +76,44 @@ def _setup(
             "format": "text",
             "content": "\n".join(lines),
         }
+    if profile.kind == "opencode":
+        # Shape per OpenCode docs (opencode.ai/docs/providers, /migrate-v1), checked
+        # 2026-12-03: V2 is current stable; the commented V1 block serves pinned 1.x
+        # installs (e.g. Harness2's OpenCode 1.14 executor).
+        caps = first.get("capabilities") or {}
+        tools = "true" if caps.get("tools") else "false"
+        return {
+            "target": "~/.config/opencode/opencode.jsonc (or <project>/opencode.jsonc)",
+            "format": "jsonc",
+            "content": (
+                "{\n"
+                '  "$schema": "https://opencode.ai/config.json",\n'
+                '  "model": "imperium/local",\n'
+                '  "providers": {\n'
+                '    "imperium": {\n'
+                '      "name": "Imperium",\n'
+                '      "package": "@opencode/ai/providers/openai-compatible",\n'
+                '      "settings": {\n'
+                f'        "baseURL": "{base_url}",\n'
+                '        "apiKey": "{env:ROUTER_API_KEY}"\n'
+                "      },\n"
+                '      "models": {\n'
+                '        "local": {\n'
+                '          "name": "Imperium local",\n'
+                f'          "capabilities": {{"tools": {tools}, "input": ["text"], "output": ["text"]}},\n'
+                f'          "limit": {{"context": {context_length}, "output": 8192}}\n'
+                "        }\n"
+                "      }\n"
+                "    }\n"
+                "  }\n"
+                "}\n"
+                "// OpenCode 1.x (V1 schema) uses this shape instead:\n"
+                '// {"provider": {"imperium": {"npm": "@ai-sdk/openai-compatible",\n'
+                f'//   "api": "{base_url}", "options": {{"apiKey": "{{env:ROUTER_API_KEY}}"}},\n'
+                '//   "models": {"local": {}}}}, "model": "imperium/local"}\n'
+                "// Set ROUTER_API_KEY=local when router auth is disabled."
+            ),
+        }
     if profile.kind == "claude_code":
         return {
             "target": "LiteLLM Proxy config plus a separate claude-local launcher",
