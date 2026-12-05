@@ -33,7 +33,7 @@ harnesses:
     location: host
     connections:
       default:
-        model: utility_cpu
+        model: slot_chat
 
   claude_code_local:
     display_name: Claude Code (local)
@@ -52,4 +52,14 @@ harnesses:
     connections:
       default:
         # Dedicated local slot; unavailable means skip, never use chat/cloud.
+        model: scribe
+
+  scribe:
+    display_name: Scribe (Host)
+    kind: scribe
+    protocol: openai
+    location: host
+    connections:
+      default:
+        # Dedicated local slot for host clients (Hermes, Pi); unavailable means skip, never chat/cloud.
         model: scribe

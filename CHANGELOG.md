@@ -4,8 +4,19 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Host `scribe` harness (`/harnesses/scribe/v1`) pinned to the dedicated `scribe`
+  slot for Hermes, Pi, and delegated CLI workers; it shares the `local:scribe`
+  lane with Docker's `a0_scribe` (`docs/scribe-integration.md`).
+- `integrations/hermes/delegated-worker/` skill: privacy-gated background CLI
+  workers (Pi local by default; Claude/Codex only after the disclosure gate, with
+  secrets, personal, operator-data, and security-surface findings never
+  overridable), tracked in the maakav task tracker and Pen & Paper.
+
 ### Changed
 
+- The committed `pi` harness now pins `slot_chat` instead of `utility_cpu`.
 - Managed Windows `llama.cpp` runtime pin updated to `b12359`, the rolling binary
   build corresponding to upstream `llama.cpp` `v1.0.0` (CUDA 12.4 assets, driver
   floor `551.61` preserved):

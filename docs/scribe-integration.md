@@ -32,6 +32,23 @@ failures open the client circuit for 120 seconds. Healthy or busy replies reset
 that failure streak. Secrets stay in the environment and proxy/redirect behavior
 must not carry content to a different target.
 
+## Host and Docker endpoints
+
+Two harnesses pin the same `scribe` slot; pick by where the client runs:
+
+| Harness | Base URL | Clients |
+| --- | --- | --- |
+| `scribe` (`location: host`) | `http://127.0.0.1:9000/harnesses/scribe/v1` | Host runtimes: Hermes, Pi, delegated CLI workers |
+| `a0_scribe` (`location: docker`) | `http://host.docker.internal:9000/harnesses/a0_scribe/v1` | Agent Zero in Docker |
+
+Both share the `queues["local:scribe"]` admission lane and its bounds, so a host
+and a Docker client never run two Scribe inferences beyond those limits. Both
+send `routing.local_only: true`; an unavailable slot returns
+`503 harness_model_unavailable` and the client skips the note, never falling
+back to chat or a cloud model. Either way the client writes the resulting note
+to Pen & Paper itself (see the delegated worker's `scribe_sink.py` under
+`integrations/hermes/delegated-worker/`); Imperium stores only safe metadata.
+
 ## Admission and privacy
 
 `A0_FLEET_SCRIBE_MAX_ACTIVE=1` and `A0_FLEET_SCRIBE_MAX_QUEUE=4` are the defaults.
