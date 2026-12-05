@@ -32,6 +32,7 @@ from local_model_router.setup import SetupError
 from local_model_router.upstreams.registry import UpstreamConfig, match_upstream_model
 from .fleet_manager import AgentIdentity, context_windows_from_slots, vram_unknown_summary
 from .http_client import SharedHttpClient
+from .hermes_model_watcher import profile_bool
 from .models_listing import FetchFn, _default_fetch as _models_default_fetch
 from .routing_intent import RoutingIntentRequest
 from .swarm_gate import CapacitySnapshot
@@ -713,9 +714,9 @@ class RouterContext:
             effective_n_ctx=effective_n_ctx,
             configured_n_ctx=profile_cfg.get("context_size"),
             context_source=self.hermes_watcher.context_source if self.hermes_watcher is not None else None,
-            supports_tools=profile_cfg.get("supports_tools"),
-            supports_vision=False,
-            supports_json_mode=profile_cfg.get("supports_json_mode"),
+            supports_tools=profile_bool(profile_cfg, "supports_tools"),
+            supports_vision=profile_bool(profile_cfg, "supports_vision"),
+            supports_json_mode=profile_bool(profile_cfg, "supports_json_mode"),
             trust_tier=profile_cfg.get("trust_tier"),
         )
 

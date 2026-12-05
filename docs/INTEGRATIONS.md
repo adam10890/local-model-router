@@ -86,6 +86,12 @@ Notes:
   value is measured it is `Unknown`, and the configured 128K request must not
   be treated as measured. Hermes 0.21.0 refuses configurations below its 64K
   minimum, so a stale 32768 default is not a valid substitute.
+- Router `GET /v1/models` entries `local`, `ornith`, and `uncensored` also
+  carry the active profile's tools/vision/json flags, `meta.reasoning`
+  (`supported`, `default`), and `meta.compaction_threshold_ratio` plus
+  `meta.compaction_threshold_tokens`. `local` follows the loaded profile and
+  updates on the next request after a swap. Clients that only read OpenAI's
+  `id` / `object` / `created` / `owned_by` can ignore the extra fields.
 - Prefer `discover_models: false` on a dedicated pin; discovery noise has been
   observed against paths like `/harnesses/hermes/api/v1` (404) while
   `/harnesses/hermes/v1` succeeds.

@@ -32,6 +32,28 @@ _LEASE_WAIT_ENV = "IMPERIUM_LEASE_WAIT_SECONDS"
 _MAX_LEASE_WAIT_SECONDS = 840.0
 _LEASE_POLL_SECONDS = 1.0
 
+# Omitted profiles stay "off" so an old file does not start advertising thinking.
+DEFAULT_REASONING_DEFAULT = "off"
+REASONING_LEVELS = ("off", "low", "medium", "high")
+# Same ratio context planning uses when it bounds history.
+DEFAULT_COMPACTION_THRESHOLD_RATIO = 0.70
+# Model-agnostic llama.cpp fragments. enable_thinking is the switch most
+# Jinja templates honor. thinking_budget is a hint for templates that read it;
+# templates that do not know the key ignore it. off sends no thinking budget.
+DEFAULT_REASONING_EFFORTS: dict[str, dict[str, Any]] = {
+    "off": {"chat_template_kwargs": {"enable_thinking": False}},
+    "low": {"chat_template_kwargs": {"enable_thinking": True, "thinking_budget": 1024}},
+    "medium": {"chat_template_kwargs": {"enable_thinking": True, "thinking_budget": 8192}},
+    "high": {"chat_template_kwargs": {"enable_thinking": True, "thinking_budget": 32768}},
+}
+_LAUNCH_EXCLUDED_KEYS = {
+    "default_max_tokens",
+    "chat_template_path",
+    "reasoning_default",
+    "reasoning_efforts",
+    "compaction_threshold_ratio",
+}
+
 
 def _clamp_lease_wait(raw: Any) -> float:
     try:
@@ -188,6 +210,116 @@ def pin_extra_ids(profiles: dict[str, dict[str, Any]]) -> set[str]:
     return ids
 
 
+def profile_bool(profile: Optional[dict[str, Any]], key: str, default: bool = False) -> bool:
+    if not isinstance(profile, dict):
+        return default
+    value = profile.get(key)
+    return value if isinstance(value, bool) else default
+
+
+def _compaction_ratio(value: Any) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_COMPACTION_THRESHOLD_RATIO
+    if not math.isfinite(parsed) or parsed <= 0 or parsed > 1:
+        return DEFAULT_COMPACTION_THRESHOLD_RATIO
+    return parsed
+
+
+def _reasoning_default(value: Any) -> str:
+    level = str(value or "").strip().lower()
+    if level in REASONING_LEVELS:
+        return level
+    return DEFAULT_REASONING_DEFAULT
+
+
+def _copy_efforts(source: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    copied: dict[str, dict[str, Any]] = {}
+    for level, spec in source.items():
+        kwargs = spec.get("chat_template_kwargs")
+        effort = dict(spec)
+        if isinstance(kwargs, dict):
+            effort["chat_template_kwargs"] = dict(kwargs)
+        copied[level] = effort
+    return copied
+
+
+def _reasoning_efforts(value: Any) -> dict[str, dict[str, Any]]:
+    efforts = _copy_efforts(DEFAULT_REASONING_EFFORTS)
+    if not isinstance(value, dict):
+        return efforts
+    for key, spec in value.items():
+        level = str(key).strip().lower()
+        if level in REASONING_LEVELS and isinstance(spec, dict):
+            efforts[level] = spec
+    return efforts
+
+
+def normalize_gpu_profile(raw: dict[str, Any]) -> dict[str, Any]:
+    """Fill optional reasoning and compaction fields. Old profiles still load."""
+    profile = dict(raw)
+    profile["supports_tools"] = profile_bool(raw, "supports_tools")
+    profile["supports_vision"] = profile_bool(raw, "supports_vision")
+    profile["supports_json_mode"] = profile_bool(raw, "supports_json_mode")
+    profile["reasoning_default"] = _reasoning_default(raw.get("reasoning_default"))
+    profile["reasoning_efforts"] = _reasoning_efforts(raw.get("reasoning_efforts"))
+    profile["compaction_threshold_ratio"] = _compaction_ratio(
+        raw.get("compaction_threshold_ratio", DEFAULT_COMPACTION_THRESHOLD_RATIO)
+    )
+    return profile
+
+
+def hermes_profile_for_listing(cfg: HermesGpuConfig, model_id: str, loaded: Optional[str]) -> Optional[str]:
+    """`local` follows the loaded GGUF. Other ids keep their own profile."""
+    if model_id == "local" and loaded in cfg.profiles:
+        return loaded
+    return cfg.profile_for_model(model_id)
+
+
+def describe_hermes_profile(
+    profile: dict[str, Any],
+    *,
+    profile_id: Optional[str],
+    effective_n_ctx: Any = None,
+    context_source: Optional[str] = None,
+    live: bool = False,
+) -> dict[str, Any]:
+    """OpenAI-compatible facts for one Hermes profile. Extra keys stay under meta."""
+    normalized = normalize_gpu_profile(profile)
+    measured = _positive_int(effective_n_ctx) if live else None
+    configured = _positive_int(normalized.get("context_size"))
+    token_base = measured if measured is not None else configured
+    ratio = normalized["compaction_threshold_ratio"]
+    # Thousandths keep a two-decimal ratio exact: 0.70 of 131072 is 91750 tokens.
+    supported = normalized["reasoning_default"] in {"low", "medium", "high"}
+    vision = normalized["supports_vision"]
+    return {
+        "capabilities": {
+            "tools": normalized["supports_tools"],
+            "vision": vision,
+            "json_mode": normalized["supports_json_mode"],
+            "reasoning": supported,
+        },
+        "context_size": measured,
+        "meta": {
+            "hermes_gpu": True,
+            "hermes_profile": profile_id,
+            "configured_n_ctx": normalized.get("context_size"),
+            "effective_n_ctx": measured,
+            "context_source": context_source if measured else None,
+            "supports_vision": vision,
+            "vision_note": None if vision else "No mmproj is loaded in this profile",
+            "reasoning": {
+                "supported": supported,
+                "default": normalized["reasoning_default"],
+            },
+            "compaction_threshold_ratio": ratio,
+            "compaction_threshold_tokens": (token_base * int(round(ratio * 1000))) // 1000 if token_base else None,
+        },
+    }
+
+
 @dataclass
 class HermesGpuConfig:
     slot_id: str
@@ -285,7 +417,11 @@ def load_hermes_gpu_config(path: Path, fleet_config_path: str | os.PathLike[str]
             os.environ.get(_LEASE_WAIT_ENV) or data.get("lease_wait_seconds", 0.0)
         ),
         hermes_home=home,
-        profiles={str(key): dict(value) for key, value in profiles.items() if isinstance(value, dict)},
+        profiles={
+            str(key): normalize_gpu_profile(value)
+            for key, value in profiles.items()
+            if isinstance(value, dict)
+        },
         path=path,
         config_path=Path(fleet_config_path),
     )
@@ -462,7 +598,7 @@ class HermesModelWatcher:
             "effective_n_ctx": self.effective_n_ctx,
             "context_source": self.context_source,
             "load_generation": self.load_generation,
-            "supports_vision": False,
+            "supports_vision": profile_bool(self.cfg.profiles.get(self.loaded or ""), "supports_vision"),
         }
 
     def retry_response(self) -> Optional[tuple[str, int]]:
@@ -660,7 +796,7 @@ class HermesModelWatcher:
         profile = {
             key: value
             for key, value in self.cfg.profiles[profile_id].items()
-            if key not in {"default_max_tokens", "chat_template_path"}
+            if key not in _LAUNCH_EXCLUDED_KEYS
         }
         template = str(self.cfg.profiles[profile_id].get("chat_template_path") or "").strip()
         args = list(profile.get("extra_args") or [])
