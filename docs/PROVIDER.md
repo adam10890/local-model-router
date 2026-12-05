@@ -360,6 +360,27 @@ of `extra_args` from drifting. The one-time migration may retain one backup of
 the old local fleet config; normal swaps update only process memory and the
 small atomic state file, not YAML or per-swap backups.
 
+Each profile may also set:
+
+- `compaction_threshold_ratio`, default `0.70` when omitted or invalid.
+- `reasoning_default`: `off`, `low`, `medium`, or `high`. Omitted or unknown
+  means `off`, so an older profile file does not start advertising thinking.
+  The OBLITERATED example stays `off`.
+- `reasoning_efforts`, a map of those levels to llama.cpp request fragments.
+  The built-in map is model-agnostic: `chat_template_kwargs.enable_thinking`,
+  plus `thinking_budget` 1024 / 8192 / 32768 for low / medium / high. `off`
+  sets `enable_thinking` false. A profile replaces a level entirely; unknown
+  levels are ignored. This map is not applied to chat requests yet.
+
+`GET /v1/models` reports those facts on `ornith`, `uncensored`, and `local`.
+Tools, vision, and JSON come from the profile. Reasoning support is true when
+the default is low, medium, or high. The compaction token count uses measured
+`effective_n_ctx` while that profile is loaded, and the configured context
+otherwise. `local` shows the loaded profile after a swap, and the `ornith`
+profile when nothing is loaded. The session follower still treats the name
+`local` as the `ornith` profile. Extra fields stay under `capabilities` and
+`meta`.
+
 The watcher reads Hermes SQLite in read-only mode and considers at most 32
 open, non-archived sessions whose `COALESCE(last_activity_at, started_at)` is
 within 15 minutes. The newest recognized selection wins. With no recent

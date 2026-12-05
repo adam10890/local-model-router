@@ -66,6 +66,16 @@ All notable changes to this project are documented here.
 
 ### Added
 
+- Hermes GPU profiles carry optional `reasoning_default` (`off` / `low` /
+  `medium` / `high`, default `off`) and `reasoning_efforts`. The built-in map
+  sends llama.cpp `chat_template_kwargs.enable_thinking` plus a thinking
+  budget of 1024 / 8192 / 32768. `compaction_threshold_ratio` defaults to
+  `0.70`. Older profile files still load. `GET /v1/models` reports the
+  profile's tools, vision, JSON, reasoning support and default, measured
+  context, and compaction threshold in tokens on `ornith`, `uncensored`, and
+  `local`. `local` follows the loaded profile and refreshes on every swap.
+  The fields stay under `capabilities` and `meta`. Package version `0.18.0`.
+  Chat requests do not apply the effort map yet.
 - `GET /fleet/status` reports `compute.console_input_age_ms`, the milliseconds
   since the last input in the active Windows console session. A verified `0`
   stays `0`. `null` means the session or measurement could not be verified,

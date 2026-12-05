@@ -169,7 +169,13 @@ point: `__main__.py` (`python -m local_model_router`).
 - `GET /v1/models` lists aliases first; live slot models merge into matching
   alias entries as `meta.live` instead of duplicating ids. Capability/context
   metadata is additive and must remain safe for OpenAI-compatible clients to
-  ignore.
+  ignore. Hermes ids `ornith`, `uncensored`, and `local` publish the profile's
+  tools, vision, and json flags plus reasoning support/default and the
+  compaction threshold (ratio and tokens) under the existing `capabilities`
+  and `meta` objects. `local` follows the loaded profile when one is loaded,
+  and otherwise stays the `ornith` profile. Those values are read from the
+  watcher snapshot on each request, so a swap updates them. Session selection
+  still maps the name `local` to the `ornith` profile.
 - Prompt cache is opt-in via `A0_LMM_ROUTER_PROMPT_CACHE=1`, in-memory only,
   and limited to deterministic non-streaming requests. Cache status is exposed
   in response headers and telemetry, but prompt bodies are not stored.

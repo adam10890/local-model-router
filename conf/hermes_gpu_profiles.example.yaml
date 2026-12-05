@@ -30,6 +30,16 @@ profiles:
     supports_tools: true
     supports_vision: false
     supports_json_mode: true
+    compaction_threshold_ratio: 0.70
+    reasoning_default: medium
+    # Optional. Omitted levels use the built-in map: chat_template_kwargs
+    # enable_thinking, with thinking_budget 1024 / 8192 / 32768 for
+    # low / medium / high. off disables thinking.
+    # reasoning_efforts:
+    #   high:
+    #     chat_template_kwargs:
+    #       enable_thinking: true
+    #       thinking_budget: 32768
     # Experimental first attempt only. If startup fails, the watcher retries
     # this same GGUF without speculative flags; this is not a support claim.
     extra_args:
@@ -77,6 +87,8 @@ profiles:
     supports_tools: true
     supports_vision: false
     supports_json_mode: true
+    compaction_threshold_ratio: 0.70
+    reasoning_default: off
     # Experimental first attempt only; the next bounded attempt removes these
     # speculative flags before starting the same GGUF again.
     extra_args:
