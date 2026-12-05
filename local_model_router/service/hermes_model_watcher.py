@@ -291,6 +291,7 @@ def describe_hermes_profile(
     configured = _positive_int(normalized.get("context_size"))
     token_base = measured if measured is not None else configured
     ratio = normalized["compaction_threshold_ratio"]
+    # Thousandths keep a two-decimal ratio exact: 0.70 of 131072 is 91750 tokens.
     supported = normalized["reasoning_default"] in {"low", "medium", "high"}
     vision = normalized["supports_vision"]
     return {
@@ -314,7 +315,7 @@ def describe_hermes_profile(
                 "default": normalized["reasoning_default"],
             },
             "compaction_threshold_ratio": ratio,
-            "compaction_threshold_tokens": int(token_base * ratio) if token_base else None,
+            "compaction_threshold_tokens": (token_base * int(round(ratio * 1000))) // 1000 if token_base else None,
         },
     }
 

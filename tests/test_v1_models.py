@@ -19,6 +19,7 @@ from local_model_router.service.hermes_model_watcher import (  # noqa: E402
     DEFAULT_COMPACTION_THRESHOLD_RATIO,
     DEFAULT_REASONING_DEFAULT,
     DEFAULT_REASONING_EFFORTS,
+    describe_hermes_profile,
     load_hermes_gpu_config,
 )
 from local_model_router.service.models_listing import list_models  # noqa: E402
@@ -278,6 +279,8 @@ def test_gpu_profile_schema_defaults_and_old_files(tmp_path):
     assert profile["compaction_threshold_ratio"] == DEFAULT_COMPACTION_THRESHOLD_RATIO
     assert profile["reasoning_efforts"] == DEFAULT_REASONING_EFFORTS
     assert profile["model_path"] == "ornith.gguf"
+    facts = describe_hermes_profile(profile, profile_id="ornith", live=False)
+    assert facts["meta"]["compaction_threshold_tokens"] == 2867
 
     path.write_text(
         yaml.safe_dump(
