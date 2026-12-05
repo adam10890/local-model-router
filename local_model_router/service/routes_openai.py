@@ -46,7 +46,11 @@ from .context import (
     resolve_app_hook,
 )
 from .fleet_manager import FleetQueue, QueueFull, identity_from_headers
-from .hermes_model_watcher import public_hermes_model_ids
+from .hermes_model_watcher import (
+    describe_hermes_profile,
+    hermes_profile_for_listing,
+    public_hermes_model_ids,
+)
 from .models_listing import list_models
 from .prompt_cache import cache_key as prompt_cache_key, is_cacheable as prompt_is_cacheable
 from .sse_usage import SseUsageExtractor, UsageOnlyEventFilter, request_stream_usage
@@ -448,14 +452,17 @@ async def v1_models(ctx: RouterContext, request: Request) -> JSONResponse:
             })
     if ctx.gpu_cfg is not None:
         gpu_status = ctx.hermes_watcher.snapshot() if ctx.hermes_watcher is not None else {}
+        loaded = gpu_status.get("loaded")
         for model_id in public_hermes_model_ids():
-            profile_id = ctx.gpu_cfg.profile_for_model(model_id)
+            profile_id = hermes_profile_for_listing(ctx.gpu_cfg, model_id, loaded)
             profile_cfg = ctx.gpu_cfg.profiles.get(profile_id or "") or {}
-            configured_n_ctx = profile_cfg.get("context_size")
-            effective_n_ctx = (
-                gpu_status.get("effective_n_ctx")
-                if profile_id and gpu_status.get("loaded") == profile_id
-                else None
+            live = bool(profile_id) and loaded == profile_id
+            facts = describe_hermes_profile(
+                profile_cfg,
+                profile_id=profile_id,
+                effective_n_ctx=gpu_status.get("effective_n_ctx"),
+                context_source=gpu_status.get("context_source"),
+                live=live,
             )
             existing = next((row for row in listing["data"] if row.get("id") == model_id), None)
             entry = existing or {
@@ -465,21 +472,11 @@ async def v1_models(ctx: RouterContext, request: Request) -> JSONResponse:
                 "owned_by": "local-model-router",
                 "meta": {"kind": "alias", "maps_to_role": "chat"},
             }
-            entry["capabilities"] = {
-                "tools": bool(profile_cfg.get("supports_tools")),
-                "vision": False,
-                "json_mode": bool(profile_cfg.get("supports_json_mode")),
-            }
-            entry["context_size"] = effective_n_ctx
-            entry.setdefault("meta", {}).update({
-                "hermes_gpu": True,
-                "hermes_profile": profile_id,
-                "configured_n_ctx": configured_n_ctx,
-                "effective_n_ctx": effective_n_ctx,
-                "context_source": gpu_status.get("context_source") if effective_n_ctx else None,
-                "supports_vision": False,
-                "vision_note": "No mmproj is loaded in this profile",
-            })
+            capabilities = dict(entry.get("capabilities") or {})
+            capabilities.update(facts["capabilities"])
+            entry["capabilities"] = capabilities
+            entry["context_size"] = facts["context_size"]
+            entry.setdefault("meta", {}).update(facts["meta"])
             if existing is None:
                 existing_ids.add(model_id)
                 listing["data"].append(entry)

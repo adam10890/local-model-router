@@ -12,7 +12,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import yaml  # noqa: E402
+
 from local_model_router.service.app import create_app  # noqa: E402
+from local_model_router.service.hermes_model_watcher import (  # noqa: E402
+    DEFAULT_COMPACTION_THRESHOLD_RATIO,
+    DEFAULT_REASONING_DEFAULT,
+    DEFAULT_REASONING_EFFORTS,
+    load_hermes_gpu_config,
+)
 from local_model_router.service.models_listing import list_models  # noqa: E402
 
 _CONFIG = textwrap.dedent("""
@@ -134,3 +142,172 @@ def test_model_listing_probes_slots_concurrently():
     asyncio.run(list_models(Observer(), fetch=slow_fetch))
 
     assert max_active == 2
+
+
+class _LoadedProfile:
+    def __init__(self) -> None:
+        self.loaded = None
+        self.effective_n_ctx = None
+        self.context_source = None
+
+    def snapshot(self):
+        return {
+            "loaded": self.loaded,
+            "effective_n_ctx": self.effective_n_ctx,
+            "context_source": self.context_source,
+        }
+
+
+def _write_gpu_profiles(tmp_path, profiles: dict) -> None:
+    fleet = tmp_path / "llama_cpp_servers.yaml"
+    fleet.write_text("active_slots: []\nglobal:\n  backend: remote\n", encoding="utf-8")
+    (tmp_path / "hermes_gpu_profiles.yaml").write_text(
+        yaml.safe_dump({"slot_id": "slot_chat", "profiles": profiles}),
+        encoding="utf-8",
+    )
+
+
+def test_v1_models_local_alias_follows_profile_swap(tmp_path, monkeypatch):
+    monkeypatch.delenv("A0_LMM_ROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("A0_LMM_ROUTER_HERMES_WATCHER", "0")
+    _write_gpu_profiles(
+        tmp_path,
+        {
+            "ornith": {
+                "model_id": "ornith",
+                "model_path": "ornith.gguf",
+                "context_size": 65536,
+                "supports_tools": True,
+                "supports_vision": False,
+                "supports_json_mode": True,
+                "reasoning_default": "medium",
+                "compaction_threshold_ratio": 0.5,
+            },
+            "qwen38_27b": {
+                "model_id": "qwen38_27b",
+                "model_path": "qwen.gguf",
+                "context_size": 32768,
+                "supports_tools": False,
+                "supports_vision": True,
+                "supports_json_mode": False,
+                "reasoning_default": "off",
+                "compaction_threshold_ratio": 0.5,
+            },
+        },
+    )
+    app = create_app(
+        str(tmp_path / "llama_cpp_servers.yaml"),
+        harnesses_path=str(tmp_path / "missing-harnesses.yaml"),
+    )
+    watcher = _LoadedProfile()
+    app.state.context.hermes_watcher = watcher
+    client = TestClient(app)
+
+    watcher.loaded = "ornith"
+    watcher.effective_n_ctx = 65536
+    watcher.context_source = "props"
+    first = {row["id"]: row for row in client.get("/v1/models").json()["data"]}
+
+    assert first["local"]["object"] == "model"
+    assert first["local"]["context_size"] == 65536
+    assert first["local"]["meta"]["hermes_profile"] == "ornith"
+    assert first["local"]["meta"]["effective_n_ctx"] == 65536
+    assert first["local"]["meta"]["configured_n_ctx"] == 65536
+    assert first["local"]["capabilities"]["tools"] is True
+    assert first["local"]["capabilities"]["vision"] is False
+    assert first["local"]["capabilities"]["json_mode"] is True
+    assert first["local"]["capabilities"]["reasoning"] is True
+    assert first["local"]["meta"]["reasoning"] == {"supported": True, "default": "medium"}
+    assert first["local"]["meta"]["compaction_threshold_ratio"] == 0.5
+    assert first["local"]["meta"]["compaction_threshold_tokens"] == 32768
+    assert first["ornith"]["meta"]["effective_n_ctx"] == 65536
+    assert first["uncensored"]["context_size"] is None
+    assert first["uncensored"]["capabilities"]["vision"] is True
+    assert first["uncensored"]["meta"]["compaction_threshold_tokens"] == 16384
+    assert first["auto"]["meta"]["kind"] == "alias"
+
+    watcher.loaded = "qwen38_27b"
+    watcher.effective_n_ctx = 32768
+    second = {row["id"]: row for row in client.get("/v1/models").json()["data"]}
+
+    assert second["local"]["context_size"] == 32768
+    assert second["local"]["meta"]["hermes_profile"] == "qwen38_27b"
+    assert second["local"]["meta"]["effective_n_ctx"] == 32768
+    assert second["local"]["capabilities"]["tools"] is False
+    assert second["local"]["capabilities"]["vision"] is True
+    assert second["local"]["capabilities"]["json_mode"] is False
+    assert second["local"]["capabilities"]["reasoning"] is False
+    assert second["local"]["meta"]["reasoning"]["default"] == "off"
+    assert second["local"]["meta"]["vision_note"] is None
+    assert second["local"]["meta"]["compaction_threshold_tokens"] == 16384
+    assert second["uncensored"]["context_size"] == 32768
+    assert second["ornith"]["context_size"] is None
+    assert second["ornith"]["capabilities"]["tools"] is True
+    assert second["ornith"]["meta"]["effective_n_ctx"] is None
+
+
+def test_gpu_profile_schema_defaults_and_old_files(tmp_path):
+    path = tmp_path / "hermes_gpu_profiles.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "profiles": {
+                    "ornith": {
+                        "model_id": "ornith",
+                        "model_path": "ornith.gguf",
+                        "context_size": 4096,
+                        "supports_tools": True,
+                        "supports_vision": False,
+                        "supports_json_mode": True,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = load_hermes_gpu_config(path, tmp_path / "fleet.yaml")
+
+    assert cfg is not None
+    profile = cfg.profiles["ornith"]
+    assert profile["context_size"] == 4096
+    assert profile["supports_tools"] is True
+    assert profile["supports_vision"] is False
+    assert profile["supports_json_mode"] is True
+    assert profile["reasoning_default"] == DEFAULT_REASONING_DEFAULT == "off"
+    assert profile["compaction_threshold_ratio"] == DEFAULT_COMPACTION_THRESHOLD_RATIO
+    assert profile["reasoning_efforts"] == DEFAULT_REASONING_EFFORTS
+    assert profile["model_path"] == "ornith.gguf"
+
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "profiles": {
+                    "ornith": {
+                        "model_id": "ornith",
+                        "reasoning_default": "turbo",
+                        "compaction_threshold_ratio": "wide",
+                        "supports_tools": "yes",
+                        "reasoning_efforts": {
+                            "low": "bad",
+                            "high": {"chat_template_kwargs": {"enable_thinking": False}},
+                            "custom": {"chat_template_kwargs": {"enable_thinking": True}},
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    repaired = load_hermes_gpu_config(path, tmp_path / "fleet.yaml")
+    assert repaired is not None
+    repaired_profile = repaired.profiles["ornith"]
+    assert repaired_profile["reasoning_default"] == "off"
+    assert repaired_profile["compaction_threshold_ratio"] == DEFAULT_COMPACTION_THRESHOLD_RATIO
+    assert repaired_profile["supports_tools"] is False
+    assert repaired_profile["reasoning_efforts"]["low"] == DEFAULT_REASONING_EFFORTS["low"]
+    assert repaired_profile["reasoning_efforts"]["medium"] == DEFAULT_REASONING_EFFORTS["medium"]
+    assert repaired_profile["reasoning_efforts"]["off"] == DEFAULT_REASONING_EFFORTS["off"]
+    assert repaired_profile["reasoning_efforts"]["high"]["chat_template_kwargs"]["enable_thinking"] is False
+    assert "custom" not in repaired_profile["reasoning_efforts"]
