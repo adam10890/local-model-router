@@ -192,7 +192,7 @@ def test_committed_profiles_cover_current_harnesses_and_claude_adapter():
     path = Path(__file__).resolve().parents[1] / "conf" / "harnesses.yaml"
     profiles = HarnessProfiles.load(path)
     assert {item.harness_id for item in profiles.list_profiles()} == {
-        "a0_scribe", "agent_zero", "claude_code_local", "hermes", "pi",
+        "a0_scribe", "agent_zero", "claude_code_local", "hermes", "pi", "scribe",
     }
     hermes_model = profiles.resolve("hermes").model
     assert hermes_model, "hermes must pin a concrete model"
