@@ -691,3 +691,37 @@ def test_build_command_locks_ornith_v1_flag_contract(tmp_path):
     assert ("--cache-type-k", "f8_e4m3") not in pairs
     assert ("--cache-type-v", "f8_e4m3") not in pairs
     assert all("cuda-13.5" not in token for token in cmd)
+
+
+def test_multi_slot_process_state_persists_and_removes_independently(tmp_path):
+    import json
+
+    state_file = tmp_path / "runtime-process.json"
+    # Seed legacy single-slot schema without `slots` dict to cover upgrade path
+    state_file.write_text(
+        json.dumps({"slot_id": "slot_chat", "pid": 1111, "port": 8080, "process_created_at": 10.0}),
+        encoding="utf-8",
+    )
+    backend = SubprocessBackend({})
+    backend._process_state_path = state_file
+    backend._write_process_state(
+        "utility_cpu",
+        {"model_path": "spark.gguf", "port": 8089},
+        2222,
+        20.0,
+        "llama-server",
+    )
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert set(saved["slots"].keys()) == {"slot_chat", "utility_cpu"}
+    assert saved["pid"] == 1111  # primary stays slot_chat
+
+    # Cover adopt_slot reading from multi-slot `slots` map
+    assert backend.adopt_slot("utility_cpu", {"port": 9999}) is False
+
+    backend._remove_process_state(1111)
+    after_one = json.loads(state_file.read_text(encoding="utf-8"))
+    assert list(after_one["slots"].keys()) == ["utility_cpu"]
+    assert after_one["pid"] == 2222
+
+    backend._remove_process_state(2222)
+    assert not state_file.exists()
