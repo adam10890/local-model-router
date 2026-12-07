@@ -18,6 +18,10 @@ async health checks.
 - `smart_router/` — failover chains + `SlotHealthChecker`.
 - `context_planner.py` / `context_calculator.py` — max-feasible context
   planning for GGUF models.
+- `compute_calculator.py` — deterministic closed-form real-time solver for
+  unknown compute demand `C(M, T, N)` (VRAM/RAM footprint, hybrid/MoE/SWA KV
+  and recurrent state, active-expert union scaling, throughput, wall-clock
+  latency, and multi-slot terminal placement). Server-agnostic and stdlib-only.
 - `stats_tracker.py` — failover event recording.
 - `compute_monitor.py` — local GPU, CPU, RAM, and active-console input age.
 - `tier_observation.py` — read-only tier proposals from fresh readings,
@@ -78,7 +82,7 @@ async health checks.
 
 ## Verification
 
-- `python -m pytest tests/test_select_slot_with_failover.py tests/test_select_slot_with_failover_async.py tests/test_slot_health_checker.py tests/test_conf_resolver.py tests/test_compute_monitor.py tests/test_tier_observation.py tests/test_workload_forecast.py -q`
+- `python -m pytest tests/test_select_slot_with_failover.py tests/test_select_slot_with_failover_async.py tests/test_slot_health_checker.py tests/test_conf_resolver.py tests/test_compute_monitor.py tests/test_tier_observation.py tests/test_workload_forecast.py tests/test_compute_calculator.py -q`
 
 ## Child DOX Index
 

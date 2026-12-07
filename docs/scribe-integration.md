@@ -11,8 +11,9 @@ note; deterministic event recording continues. There is no cross-client journal.
 2. Configure a dedicated local slot with `role: scribe`, `model_id: scribe` and
    a deliberately verified `trust_tier`. The example slot is disabled. Do not
    assign an alignment label from a filename or assume available GPU memory.
-3. Keep `a0_scribe.connections.default.model: scribe` in `conf/harnesses.yaml`.
-   The pin is authoritative; an unavailable target returns
+3. Keep `a0_scribe.connections.default.model: scribe` in `conf/harnesses.yaml`;
+   the host `scribe` harness carries the same pin. The pin is authoritative; an
+   unavailable target returns
    `503 harness_model_unavailable` without cross-model fallback. Generic
    `model=scribe` routing is not this guarantee: ranked alternatives may include
    other roles even after removing chat from the configured failover chain.

@@ -54,8 +54,8 @@ def _setup(
                 "    api_key: ${ROUTER_API_KEY:-local}\n"
                 "    transport: chat_completions\n"
                 "    default_model: local\n"
-                "    models: [local]\n"
-                "    discover_models: false"
+                "    models: [local, uncensored]\n"
+                "    discover_models: true"
             ),
         }
     if profile.kind == "agent_zero":

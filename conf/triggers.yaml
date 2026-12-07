@@ -1,0 +1,25 @@
+# Deterministic compute and harness lifecycle triggers.
+# Imperium evaluates active holds as a single priority table and keeps pin
+# changes in process memory only (crash-safe; conf/harnesses.yaml on disk is untouched).
+
+triggers:
+  enabled: true
+  cpu_standby_slot: utility_cpu
+  gpu_primary_slot: slot_chat
+
+  # Shift Hermes from GPU -> CPU automatically when Agent Zero sends inference,
+  # and restore Hermes -> GPU once Agent Zero has no in-flight requests for TTL seconds.
+  agent_zero_auto_shift: true
+  agent_zero_idle_ttl_seconds: 300
+
+  # Keep utility_cpu warm in RAM at router startup (0 VRAM cost).
+  warm_cpu_on_startup: true
+
+  # Shift Hermes from GPU -> CPU while ImperiumStudio holds a GPU lease on slot_chat,
+  # restoring Hermes -> GPU after slot_chat reloads.
+  studio_lease_hermes_cpu: true
+
+  # Explicit harness commands accepted by POST /fleet/triggers/event:
+  # - agent_zero: pre-shifts Hermes -> CPU, pins Agent Zero (chat + utility) -> slot_chat
+  # - studio:     holds Hermes -> CPU while Studio owns the GPU
+  # - gaming:     drains and stops slot_chat (frees 100% VRAM), shifts Hermes -> CPU

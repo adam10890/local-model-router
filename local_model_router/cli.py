@@ -6,6 +6,7 @@
     python -m local_model_router test-route     # dry-run a routing decision
     python -m local_model_router config-check   # validate the fleet YAML
     python -m local_model_router disclosure     # task-brief rules and checks
+    python -m local_model_router calc           # real-time compute & terminal equation solver
 """
 from __future__ import annotations
 
@@ -80,6 +81,29 @@ def build_parser() -> argparse.ArgumentParser:
     update.add_argument("--yes", action="store_true", help="confirm the runtime download and activation")
     update.add_argument("--tag", help="install one rolling build, for example b12359")
     sub.add_parser("rollback", help="switch back to the previous managed llama.cpp runtime")
+
+    calc = sub.add_parser(
+        "calc",
+        help="solve deterministic real-time compute, memory, and terminal allocation equations",
+    )
+    calc.add_argument(
+        "-w",
+        "--workloads",
+        default=None,
+        help="workloads as 'task[:terminals[:ctx]],...' (e.g. coding:1,sub_agent_task:3,utility:2) or JSON list",
+    )
+    calc.add_argument(
+        "-p",
+        "--profile",
+        default=None,
+        help="GPU profile override (e.g. local or uncensored)",
+    )
+    calc.add_argument(
+        "--no-live",
+        action="store_true",
+        help="plan from static YAML hardware budgets without probing live GPU/RAM or slots",
+    )
+    calc.add_argument("--json", action="store_true", help="print full solved payload as JSON")
 
     return parser
 
@@ -645,6 +669,122 @@ def cmd_rollback(_args: argparse.Namespace) -> int:
         return 1
 
 
+def cmd_calc(args: argparse.Namespace) -> int:
+    from pathlib import Path
+    import yaml
+
+    from local_model_router.helpers.compute_calculator import (
+        parse_workloads_spec,
+        solve_fleet_allocation,
+    )
+    from local_model_router.helpers.compute_monitor import scan_hardware
+
+    conf_path = Path(_resolve_config())
+    fleet_conf: dict[str, Any] = {}
+    if conf_path.is_file():
+        with open(conf_path, encoding="utf-8") as fh:
+            fleet_conf = yaml.safe_load(fh) or {}
+
+    gpu_profiles_path = conf_path.parent / "hermes_gpu_profiles.yaml"
+    gpu_profiles: dict[str, Any] | None = None
+    gpu_slot_id = "slot_chat"
+    default_prof: str | None = None
+    if gpu_profiles_path.is_file():
+        with open(gpu_profiles_path, encoding="utf-8") as fh:
+            gpu_raw = yaml.safe_load(fh) or {}
+        if isinstance(gpu_raw.get("profiles"), dict):
+            gpu_profiles = gpu_raw["profiles"]
+            gpu_slot_id = str(gpu_raw.get("slot_id") or "slot_chat")
+            default_prof = str(gpu_raw.get("default_profile") or "") or None
+
+    try:
+        workloads = parse_workloads_spec(args.workloads) if args.workloads else None
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        print(json.dumps({"ok": False, "error": "invalid_workloads", "detail": str(exc)}, indent=2))
+        return 2
+
+    selected_prof = (str(args.profile).strip() if args.profile else None) or default_prof
+    if args.profile and gpu_profiles and selected_prof not in gpu_profiles:
+        print(
+            json.dumps(
+                {"ok": False, "error": "invalid_gpu_profile", "allowed": sorted(gpu_profiles.keys())},
+                indent=2,
+            )
+        )
+        return 2
+
+    healthy_ids: set[str] | None = None
+    live_hw: dict[str, Any] | None = None
+    if not args.no_live:
+        healthy_ids = set()
+        for sl in fleet_conf.get("active_slots") or []:
+            if sl.get("enabled", True) and sl.get("port"):
+                host = sl.get("host") or "127.0.0.1"
+                if _probe(f"http://{host}:{sl['port']}/health"):
+                    healthy_ids.add(str(sl.get("id") or ""))
+        live_hw = scan_hardware().to_dict()
+        if args.profile and default_prof and selected_prof != default_prof:
+            healthy_ids.discard(gpu_slot_id)
+            if live_hw.get("gpus"):
+                live_hw["gpus"] = [
+                    {**g, "free_vram_mb": g.get("total_vram_mb", 0), "used_vram_mb": 0}
+                    for g in live_hw["gpus"]
+                    if isinstance(g, dict)
+                ]
+
+    models_dir = (
+        os.environ.get("LLAMA_MODELS_DIR", "").strip()
+        or str((fleet_conf.get("global") or {}).get("models_dir", "") or "").strip()
+        or None
+    )
+    res = solve_fleet_allocation(
+        slots=fleet_conf.get("active_slots") or [],
+        slot_defaults=fleet_conf.get("slot_defaults"),
+        gpu_profiles=gpu_profiles,
+        gpu_slot_id=gpu_slot_id,
+        loaded_gpu_profile=selected_prof,
+        healthy_slot_ids=healthy_ids,
+        hardware_cfg=fleet_conf.get("hardware"),
+        context_policy=fleet_conf.get("context_policy"),
+        live_hardware=live_hw,
+        workloads=workloads,
+        models_dir=models_dir,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if res["feasible"] else 1
+
+    hb = res["hardware_budget"]
+    print(
+        f"Imperium Compute Solver | feasible={res['feasible']} | "
+        f"VRAM usable={hb['vram_usable_before_mib']:.0f}->{hb['vram_remaining_after_mib']:.0f} MiB ({hb['vram_source']}) | "
+        f"RAM usable={hb['ram_usable_before_mib']:.0f}->{hb['ram_remaining_after_mib']:.0f} MiB | "
+        f"BW={hb['gpu_bandwidth_gbps']:.0f}/{hb['ram_bandwidth_gbps']:.0f} GB/s"
+    )
+    print("-" * 104)
+    for s in res["slots"]:
+        rc = s["reference_capacity"]
+        st = s["reference_single_terminal"]
+        print(
+            f"[SLOT] {s['slot_id']:<12} {s['device'].upper():<3} res={str(s['resident']):<5} "
+            f"model={s['model_id']} ({s['params_total_b']}B/{s['params_active_b']}B active, kv={s['kv_bytes_per_token']:.0f} B/tok) "
+            f"| 1-term={st['estimated_tps_single']:.1f} tok/s | max_N={rc['max_feasible_terminals']} (bottleneck={rc['bottleneck']})"
+        )
+    print("-" * 104)
+    for w in res["workloads"]:
+        parts = [
+            f"{p['slot_id']}x{p['allocated_terminals']} @ {p['solved_for_slot_concurrency']['estimated_tps_per_terminal']:.1f} tok/s "
+            f"({p['solved_for_slot_concurrency']['estimated_wall_seconds']:.1f}s, +{p['solved_for_slot_concurrency']['marginal_memory_needed_mib']:.0f} MiB)"
+            for p in w["placements"]
+        ]
+        joined = ", ".join(parts) if parts else "NONE"
+        print(
+            f"[TASK] {w['workload_id']:<18} ({w['task']}, req={w['requested_terminals']}) -> "
+            f"{w['reason_code']:<21} | {joined}"
+        )
+    return 0 if res["feasible"] else 1
+
+
 _COMMANDS = {
     "serve": cmd_serve,
     "shutdown": cmd_shutdown,
@@ -658,6 +798,7 @@ _COMMANDS = {
     "setup": cmd_setup,
     "update": cmd_update,
     "rollback": cmd_rollback,
+    "calc": cmd_calc,
 }
 
 

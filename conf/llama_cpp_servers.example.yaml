@@ -61,7 +61,7 @@ active_slots:
     port: 8080
     host: 127.0.0.1
     role: chat
-    hermes_gpu_profile: ornith
+    hermes_gpu_profile: local
     enabled: false
     router_mode: false
 

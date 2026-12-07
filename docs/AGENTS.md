@@ -65,6 +65,11 @@ Durable documentation for operators, contributors, and coding agents.
   adopt and the G2 harness-evidence phase. Spynel is not a dependency.
 - `development/` owns Git workflow, branch catalog rules, and collaboration
   process.
+- `testing.md` owns the pre-code, implementation, and pre-handoff verification
+  checklist for coding agents (`תכנן רחב, ממש צר`).
+- `compute-triggers.md` owns the deterministic GPU/CPU harness trigger table,
+  edge-case guarantees, and `/fleet/triggers` operator commands backed by
+  `conf/triggers.yaml` and `local_model_router/service/harness_triggers.py`.
 
 ## Local Contracts
 

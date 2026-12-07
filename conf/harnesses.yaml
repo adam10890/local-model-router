@@ -1,8 +1,7 @@
 # Dedicated client-runtime connections. Each connection is pinned to one model.
 # API keys stay in the environment and never belong in this file.
 #
-# Prefer a local llama.cpp fleet model_id when that slot is healthy.
-# DMR Ornith remains a text/tools fallback for clients without a local pin.
+# Prefer a local llama.cpp fleet slot or live model_id (see conf/llama_cpp_servers.yaml).
 
 harnesses:
   hermes:
@@ -12,8 +11,7 @@ harnesses:
     location: host
     connections:
       default:
-        # Local llama.cpp slot model_id (see conf/llama_cpp_servers.yaml).
-        model: ornith
+        model: slot_chat
 
   agent_zero:
     display_name: Agent Zero
@@ -22,9 +20,11 @@ harnesses:
     location: docker
     connections:
       chat:
-        model: dmr/huggingface.co/deepreinforce-ai/ornith-1.0-9b-gguf:Q8_0
+        model: slot_chat
       utility:
-        model: dmr/huggingface.co/deepreinforce-ai/ornith-1.0-9b-gguf:Q8_0
+        model: slot_chat
+      uncensored_strong:
+        model: slot_chat
 
   pi:
     display_name: Pi
