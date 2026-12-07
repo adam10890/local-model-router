@@ -124,6 +124,7 @@ async def _collect_readiness(
         process_models=process_models,
         live_ids=live_ids,
         harnesses=harness_pin_checks,
+        gpu_profiles=ctx.gpu_cfg.profiles if ctx.gpu_cfg is not None else None,
     )
     return payload, setup_state_payload, slot_rows, compute, collection_errors
 

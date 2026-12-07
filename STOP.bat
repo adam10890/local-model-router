@@ -21,7 +21,13 @@ if not defined A0_LMM_ROUTER_CONFIG (
     ) else (
         set "A0_LMM_ROUTER_CONFIG=%IMPERIUM_HOME%\conf\llama_cpp_servers.yaml"
     )
+) else (
+    if not exist "%A0_LMM_ROUTER_CONFIG%" if exist "%IMPERIUM_HOME%\conf\llama_cpp_servers.yaml" (
+        set "A0_LMM_ROUTER_CONFIG=%IMPERIUM_HOME%\conf\llama_cpp_servers.yaml"
+    )
 )
+for %%F in ("%A0_LMM_ROUTER_CONFIG%") do set "A0_LMM_ROUTER_CONFIG=%%~fF"
+
 if not defined OBSERVER_PORT set "OBSERVER_PORT=9000"
 set "PYTHON=.venv\Scripts\python.exe"
 if exist "runtime\python\python.exe" set "PYTHON=runtime\python\python.exe"
@@ -29,6 +35,10 @@ if exist "runtime\python\python.exe" set "PYTHON=runtime\python\python.exe"
 if not exist "%PYTHON%" (
     echo Imperium runtime is missing; the verified shutdown command is unavailable.
     exit /b 1
+)
+
+if exist "%IMPERIUM_HOME%\autostart\imperium_autostart.ps1" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%IMPERIUM_HOME%\autostart\imperium_autostart.ps1" -Action disable -RouterRoot "%CD%" >nul 2>nul
 )
 
 "%PYTHON%" -m local_model_router shutdown

@@ -39,9 +39,13 @@ _UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _u
 class HarnessConnection:
     name: str
     model: str
+    uncensored_tool_allowlist: Optional[tuple[str, ...]] = None
 
-    def describe(self) -> Dict[str, str]:
-        return {"name": self.name, "model": self.model}
+    def describe(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"name": self.name, "model": self.model}
+        if self.uncensored_tool_allowlist is not None:
+            out["uncensored_tool_allowlist"] = list(self.uncensored_tool_allowlist)
+        return out
 
 
 @dataclass(frozen=True)
@@ -87,7 +91,17 @@ def _parse_profile(harness_id: Any, raw: Any) -> HarnessProfile:
         model = str(connection_raw.get("model") or "").strip()
         if not model:
             raise HarnessConfigError(f"connection {connection_name!r} requires a model")
-        connections[connection_name] = HarnessConnection(connection_name, model)
+        raw_allowlist = connection_raw.get("uncensored_tool_allowlist")
+        allowlist: Optional[tuple[str, ...]] = None
+        if raw_allowlist is not None:
+            if not isinstance(raw_allowlist, list) or not all(
+                isinstance(item, str) and item.strip() for item in raw_allowlist
+            ):
+                raise HarnessConfigError(
+                    f"connection {connection_name!r} uncensored_tool_allowlist must be a list of tool names"
+                )
+            allowlist = tuple(item.strip() for item in raw_allowlist)
+        connections[connection_name] = HarnessConnection(connection_name, model, allowlist)
 
     protocol = str(raw.get("protocol") or "openai").strip().lower()
     if protocol != "openai":
@@ -215,7 +229,14 @@ class HarnessProfiles:
                     "protocol": item.protocol,
                     "location": item.location,
                     "connections": {
-                        connection.name: {"model": connection.model}
+                        connection.name: {
+                            "model": connection.model,
+                            **(
+                                {"uncensored_tool_allowlist": list(connection.uncensored_tool_allowlist)}
+                                if connection.uncensored_tool_allowlist is not None
+                                else {}
+                            ),
+                        }
                         for connection in item.connections.values()
                     },
                 }
@@ -251,7 +272,14 @@ class HarnessProfiles:
             "protocol": profile.protocol,
             "location": profile.location,
             "connections": {
-                name: {"model": pinned if name == connection.name else item.model}
+                name: {
+                    "model": pinned if name == connection.name else item.model,
+                    **(
+                        {"uncensored_tool_allowlist": list(item.uncensored_tool_allowlist)}
+                        if item.uncensored_tool_allowlist is not None
+                        else {}
+                    ),
+                }
                 for name, item in profile.connections.items()
             },
         })
@@ -272,7 +300,11 @@ class HarnessProfiles:
             protocol=profile.protocol,
             location=profile.location,
             connections={
-                name: HarnessConnection(name, pinned if name == connection.name else item.model)
+                name: HarnessConnection(
+                    name,
+                    pinned if name == connection.name else item.model,
+                    item.uncensored_tool_allowlist,
+                )
                 for name, item in profile.connections.items()
             },
         )

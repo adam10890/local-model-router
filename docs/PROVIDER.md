@@ -347,7 +347,7 @@ For the managed Hermes path, keep `slot_chat` infrastructure-only in
   port: 8080
   host: 127.0.0.1
   role: chat
-  hermes_gpu_profile: ornith
+  hermes_gpu_profile: local
   enabled: true
   router_mode: false
 ```
@@ -420,11 +420,16 @@ neither probe supplies a value, `effective_n_ctx` remains `Unknown` while
 `configured_n_ctx` remains separately visible.
 
 An explicit client `max_tokens` or `max_completion_tokens` is preserved.
-When neither is present, the selected profile may supply a default; Ornith is
-configured for 16,384. A `finish_reason=length` remains intact and the
-dashboard warns that the answer may be incomplete. The OBLITERATED profile
-keeps reasoning disabled. Current profiles declare `supports_vision: false`
-because no mmproj is loaded.
+When neither is present, the selected profile may supply a default (`local` is
+configured for 16,384 in the example). Profiles also clamp unsupported
+`reasoning_effort` values using explicit `supported_reasoning_efforts` or
+automatic Jinja template / `--reasoning off` inspection (emitting
+`X-A0-Router-Reasoning-Effort-Clamped`), and any unconfigured upstream Jinja
+`reasoning_effort` rejection is returned as `400 unsupported_reasoning_effort`
+rather than a generic `500`. Avoid `--repeat-penalty > 1.05` on tool-enabled
+profiles so JSON tool calls remain intact. A `finish_reason=length` remains
+intact and the dashboard warns that the answer may be incomplete. Current
+profiles declare `supports_vision: false` because no mmproj is loaded.
 
 Unload any other GPU-resident copy of the same weights (for example a local
 Ollama load) before starting the subprocess slot, or VRAM fit will fail.
