@@ -23,6 +23,11 @@ All notable changes to this project are documented here.
   workers (Pi local by default; Claude/Codex only after the disclosure gate, with
   secrets, personal, operator-data, and security-surface findings never
   overridable), tracked in the maakav task tracker and Pen & Paper.
+- OpenCode harness profile: `conf/harnesses.yaml` gains `opencode`, routed at
+  `/harnesses/opencode/v1`, and its setup manifest emits an OpenCode V2
+  `opencode.jsonc` provider (`imperium/local`, key from `{env:ROUTER_API_KEY}`)
+  with a V1 snippet for 1.x pins. Lets OpenCode and runtimes that drive it
+  (e.g. Harness2) run on the local fleet. Package version `0.20.0`.
 
 ### Changed
 

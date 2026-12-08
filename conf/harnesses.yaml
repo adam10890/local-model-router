@@ -35,6 +35,17 @@ harnesses:
       default:
         model: slot_chat
 
+  opencode:
+    # OpenCode, and runtimes that drive it (e.g. Harness2's executor).
+    display_name: OpenCode
+    kind: opencode
+    protocol: openai
+    location: host
+    connections:
+      default:
+        # Local llama.cpp slot model_id (see conf/llama_cpp_servers.yaml).
+        model: ornith
+
   claude_code_local:
     display_name: Claude Code (local)
     kind: claude_code
