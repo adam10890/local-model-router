@@ -233,7 +233,8 @@ def _run_hermes_canary(
             )
             if result.returncode != 0:
                 # Hermes -z runs the turn in a gateway; its logs say why a turn was lost.
-                for name in ("errors.log", "gateway.log"):
+                # managed-worker.log holds the worker's traceback (Hermes redacts it on write).
+                for name in ("errors.log", "gateway.log", "managed-worker.log"):
                     log = home / "logs" / name
                     if log.is_file():
                         tail = log.read_text(encoding="utf-8", errors="replace")[-3000:]

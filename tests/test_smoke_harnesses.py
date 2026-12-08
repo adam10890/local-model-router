@@ -559,6 +559,7 @@ def test_hermes_failure_prints_gateway_log_tail_with_key_redacted(monkeypatch, c
         logs = Path(kwargs["env"]["HERMES_HOME"]) / "logs"
         logs.mkdir()
         (logs / "errors.log").write_text("Agent idle for 120s key=router-secret", encoding="utf-8")
+        (logs / "managed-worker.log").write_text("Traceback: boom router-secret", encoding="utf-8")
         return subprocess.CompletedProcess(args, 2, "", "")
 
     result = module._run_hermes_canary(
@@ -567,5 +568,6 @@ def test_hermes_failure_prints_gateway_log_tail_with_key_redacted(monkeypatch, c
     )
     err = capsys.readouterr().err
     assert "Agent idle for 120s key=<key>" in err
+    assert "Traceback: boom <key>" in err
     assert "router-secret" not in err
     assert result["reason_code"] == "client_canary_failed"
