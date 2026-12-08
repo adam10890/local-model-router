@@ -263,6 +263,7 @@ def test_hermes_canary_is_isolated_tool_free_and_sanitized(monkeypatch):
         assert "base_url: http://127.0.0.1:9001/harnesses/hermes/v1" in config
         assert "http://127.0.0.1:9000" not in config
         assert kwargs["shell"] is False
+        assert args[args.index("--provider") + 1] == "custom"
         return subprocess.CompletedProcess(
             args, 0, "Hermes banner\nIMPERIUM_CANARY_OK\n", "private stderr"
         )

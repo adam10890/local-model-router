@@ -214,7 +214,9 @@ def _run_hermes_canary(
                     "-m",
                     "local",
                     "--provider",
-                    "imperium",
+                    # The manifest's primary path (model.provider: custom); the named
+                    # `imperium` entry is optional and current Hermes workers reject it.
+                    "custom",
                     "-t",
                     _HERMES_CANARY_TOOLSET,
                     "--ignore-user-config",
