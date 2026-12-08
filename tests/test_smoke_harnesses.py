@@ -285,7 +285,7 @@ def test_hermes_canary_is_isolated_tool_free_and_sanitized(monkeypatch):
     assert result == {"status": "pass", "evidence": "tested", "routing": "verified"}
     assert observed["args"][1:3] == ["-z", module._HERMES_CANARY_PROMPT]
     assert observed["args"][observed["args"].index("-t") + 1] == module._HERMES_CANARY_TOOLSET
-    assert "--ignore-user-config" in observed["args"]
+    assert "--ignore-user-config" not in observed["args"]
     assert "OPENAI_API_KEY" not in observed["env"]
     assert "ANTHROPIC_OAUTH_TOKEN" not in observed["env"]
     assert observed["env"]["ROUTER_API_KEY"] == "router-secret"
