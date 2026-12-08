@@ -97,9 +97,10 @@ class ObserverBackend:
         supports_vision: Optional[bool] = None,
         supports_json_mode: Optional[bool] = None,
         trust_tier: Optional[str] = None,
+        compute_tier: Optional[str] = None,
     ) -> None:
         """Publish verified in-process runtime facts for routing and status views."""
-        self._runtime_slots[slot_id] = {
+        facts: Dict[str, Any] = {
             "model_id": model_id,
             "effective_n_ctx": effective_n_ctx,
             "configured_n_ctx": configured_n_ctx,
@@ -109,6 +110,21 @@ class ObserverBackend:
             "supports_json_mode": supports_json_mode,
             "trust_tier": trust_tier,
         }
+        if compute_tier in {"warm_weak", "hot_strong"}:
+            facts["compute_tier"] = compute_tier
+        self._runtime_slots[slot_id] = facts
+
+    def verified_compute_tier(self) -> str:
+        """Return one verified compute tier, or unknown when it is absent or mixed."""
+        from local_model_router.helpers.tier_observation import verified_compute_tier
+
+        return verified_compute_tier(self._runtime_slots)
+
+    def compute_tier_source(self) -> str:
+        """Return absent, runtime_slot, or mixed. Profile names are not a source."""
+        from local_model_router.helpers.tier_observation import compute_tier_source
+
+        return compute_tier_source(self._runtime_slots)
 
     def clear_runtime_slot(self, slot_id: str) -> None:
         """Remove runtime facts when the managed process is absent or unverified."""

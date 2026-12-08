@@ -14,7 +14,17 @@ from starlette.routing import Route
 
 from local_model_router.a2a.card import agent_card, skill_ids
 from local_model_router.execution import InventorySnapshot, PlanRequest, build_plan
+from local_model_router.harnesses import HarnessConfigError
 from local_model_router.helpers import budget_engine
+from local_model_router.helpers.llama_cpp_manager import BackendManager
+from local_model_router.helpers.tier_observation import (
+    observation_sources,
+    proposal_for_status,
+    read_ready_demand,
+    reading_from_compute,
+    reservations_from_manager,
+)
+from local_model_router.helpers.workload_forecast import forecast_headroom, read_workload_signal
 from local_model_router.routing.aliases import public_aliases
 from local_model_router.routing.catalog import apply_evaluation_hints, build_slot_candidates
 from .agent_library import (
@@ -105,6 +115,13 @@ async def fleet_status(ctx: RouterContext, request: Request) -> JSONResponse:
         managed = managed_slots.get(str(slot.get("id") or ""))
         if managed:
             slot["runtime"] = {field: managed.get(field) for field in runtime_fields}
+    observed_at = time.time()
+    signal_source, stats, event_report = _workload_readers(ctx)
+    manager = ctx.shared_manager if ctx.shared_manager is not None else BackendManager._instance
+    reservations = reservations_from_manager(
+        manager,
+        [str(slot.get("id") or "") for slot in slots if slot.get("id")],
+    )
     return JSONResponse(
         {
             "ok": True,
@@ -137,6 +154,28 @@ async def fleet_status(ctx: RouterContext, request: Request) -> JSONResponse:
             "requests": request_summary,
             "vram": vram,
             "compute": compute,
+            "tier_proposal": proposal_for_status(
+                compute,
+                now=observed_at,
+                samples=ctx.tier_samples,
+                current_tier=ctx.observer.verified_compute_tier(),
+                demand=read_ready_demand(ctx.ready_demand_source),
+                reservations=reservations,
+            ),
+            "workload_forecast": forecast_headroom(
+                reading_from_compute(compute),
+                signal=read_workload_signal(signal_source),
+                stats=stats,
+                reservations=reservations,
+                now=observed_at,
+            ),
+            "workload_events": event_report,
+            "observation_sources": observation_sources(
+                tier_source=ctx.observer.compute_tier_source(),
+                demand_source=ctx.ready_demand_source,
+                manager=manager,
+                signal_source=signal_source,
+            ),
             "slots": slots,
             "model_residency": snapshot,
             "context_windows": context_windows,
@@ -252,8 +291,65 @@ async def cookbook(ctx: RouterContext, request: Request) -> JSONResponse:
     return JSONResponse(report)
 
 
+_LOCAL_CLIENTS = {"127.0.0.1", "::1", "localhost", "testclient"}
+_EMPTY_EVENTS = {"accepted": 0, "learned": 0, "duplicates": 0}
+
+
+def _workload_readers(ctx: RouterContext) -> tuple[Any, Any, dict[str, int]]:
+    """Prefer an explicit test source. Otherwise use delivered Studio events."""
+    events = ctx.studio_events
+    report = events.delivery_report() if hasattr(events, "delivery_report") else dict(_EMPTY_EVENTS)
+    explicit = ctx.workload_signal_source
+    if explicit is not None:
+        if hasattr(explicit, "delivery_report"):
+            report = explicit.delivery_report()
+        return explicit, ctx.workload_stats, report
+    if report["accepted"] > 0:
+        return events, getattr(events, "stats", None), report
+    return None, ctx.workload_stats, report
+
+
+async def fleet_workload_event(ctx: RouterContext, request: Request) -> Response:
+    """Accept one local Studio event. The body is not logged or returned.
+
+    This route requires a configured bearer key. Other fleet routes stay open
+    when no key is configured.
+    """
+    if not ctx.api_key or not _authorized(request, ctx.api_key):
+        return JSONResponse(
+            {"error": "unauthorized", "detail": "missing or invalid bearer token"},
+            status_code=401,
+        )
+    host = request.client.host if request.client else ""
+    if host not in _LOCAL_CLIENTS:
+        return JSONResponse(
+            {"ok": False, "delivered": False, "learned": False, "duplicate": False, "reason": "loopback_only"},
+            status_code=403,
+        )
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    if not isinstance(body, dict):
+        return JSONResponse(
+            {"ok": False, "delivered": False, "learned": False, "duplicate": False, "reason": "rejected"},
+            status_code=400,
+        )
+    events = ctx.studio_events
+    if events is None:
+        from local_model_router.helpers.studio_lifecycle import StudioLifecycle
+
+        events = StudioLifecycle()
+        ctx.studio_events = events
+    result = events.accept_event(body)
+    return JSONResponse({"ok": result["delivered"], **result}, status_code=200 if result["delivered"] else 400)
+
+
 async def fleet_slot_start(ctx: RouterContext, request: Request) -> Response:
-    return await _run_control(ctx, request, "start")
+    resp = await _run_control(ctx, request, "start")
+    if resp.status_code < 400 and request.path_params.get("slot_id") == ctx.triggers.policy.gpu_primary_slot:
+        await ctx.triggers.on_studio_lease_change(ctx, active=False)
+    return resp
 
 
 async def fleet_slot_stop(ctx: RouterContext, request: Request) -> Response:
@@ -281,7 +377,14 @@ async def fleet_slot_stop(ctx: RouterContext, request: Request) -> Response:
                 400,
             )
         reason = raw or None
-    return await _run_control(ctx, request, "stop", reason=reason)
+    resp = await _run_control(ctx, request, "stop", reason=reason)
+    if (
+        resp.status_code < 400
+        and reason == "studio_lease"
+        and request.path_params.get("slot_id") == ctx.triggers.policy.gpu_primary_slot
+    ):
+        await ctx.triggers.on_studio_lease_change(ctx, active=True)
+    return resp
 
 
 async def fleet_start_all(ctx: RouterContext, request: Request) -> Response:
@@ -666,6 +769,339 @@ async def routing_request(ctx: RouterContext, request: Request) -> JSONResponse:
     return JSONResponse(result.model_dump())
 
 
+_VALID_FLEET_MODES = frozenset({"balanced", "a0_uncensored_strong"})
+
+
+def _slot_configured(ctx: RouterContext, slot_id: str) -> bool:
+    return any(str(s.get("id") or "") == slot_id and s.get("enabled") for s in ctx.observer.get_slots())
+
+
+def _fleet_mode_payload(ctx: RouterContext) -> Dict[str, Any]:
+    watcher = ctx.hermes_watcher
+    gpu_snap = watcher.snapshot() if watcher is not None else {}
+    target = str(ctx.fleet_mode.get("target") or ctx.fleet_mode.get("active") or "balanced")
+    expected_gpu = (
+        (watcher.cfg.profile_for_model("uncensored") or "uncensored")
+        if target == "a0_uncensored_strong" and watcher is not None
+        else "uncensored"
+        if target == "a0_uncensored_strong"
+        else (watcher.cfg.default_profile if watcher is not None else "local")
+    )
+    gpu_ready = (
+        True
+        if watcher is None
+        else (not watcher.swapping and watcher.loaded == expected_gpu)
+    )
+    hermes_pin = None
+    a0_pins: Dict[str, str] = {}
+    try:
+        hermes_pin = ctx.harness_profiles.resolve("hermes", "default").model
+    except Exception:
+        hermes_pin = None
+    try:
+        a0_prof = ctx.harness_profiles.get("agent_zero")
+        a0_pins = {k: v.model for k, v in a0_prof.connections.items()}
+    except Exception:
+        a0_pins = {}
+    return {
+        "ok": True,
+        "mode": ctx.fleet_mode.get("active", "balanced"),
+        "target_mode": target,
+        "transitioning": bool(ctx.fleet_mode.get("transitioning")) or bool(gpu_snap.get("swapping")),
+        "ready": bool(gpu_ready and ctx.fleet_mode.get("active") == target),
+        "error": ctx.fleet_mode.get("error"),
+        "hermes_pin": hermes_pin,
+        "agent_zero_pins": a0_pins,
+        "gpu": gpu_snap,
+    }
+
+
+async def _complete_balanced_transition(ctx: RouterContext) -> None:
+    watcher = ctx.hermes_watcher
+    deadline = time.monotonic() + 240.0
+    try:
+        while watcher is not None and time.monotonic() < deadline:
+            if ctx.fleet_mode.get("target") != "balanced":
+                return
+            desired = watcher.read_desired() or watcher.cfg.default_profile
+            if not watcher.swapping and watcher.loaded == desired:
+                break
+            if watcher.failure_code and not watcher.swapping:
+                ctx.fleet_mode["error"] = watcher.failure_code
+                ctx.fleet_mode["transitioning"] = False
+                return
+            await asyncio.sleep(0.5)
+
+        if ctx.fleet_mode.get("target") != "balanced":
+            return
+        ctx.fleet_mode["active"] = "balanced"
+        ctx.fleet_mode["transitioning"] = False
+        await ctx.triggers.sync_pins(ctx, event="fleet_mode_balanced", reason_code="balanced_mode_ready")
+    except Exception as exc:
+        ctx.fleet_mode["error"] = type(exc).__name__
+        ctx.fleet_mode["transitioning"] = False
+
+
+async def apply_fleet_mode(
+    ctx: RouterContext,
+    mode: str,
+    *,
+    wait: bool = False,
+    timeout_seconds: float = 180.0,
+) -> Dict[str, Any]:
+    async with ctx.mode_lock:
+        ctx.fleet_mode["target"] = mode
+        ctx.fleet_mode["error"] = None
+        ctx.fleet_mode["updated_at"] = time.time()
+        watcher = ctx.hermes_watcher
+
+        # Keep utility_cpu warm permanently for Hermes CPU standby while Agent Zero
+        # (both chat and utility) rides the hot-swapped GPU slot.
+        if _slot_configured(ctx, "utility_cpu"):
+            await ctx.fleet_control.start_slot("utility_cpu")
+        try:
+            a0_conns = tuple(ctx.harness_profiles.get("agent_zero").connections)
+        except (HarnessConfigError, KeyError):
+            a0_conns = ()
+        for a0_conn in a0_conns:
+            ctx.pin_harness_memory("agent_zero", a0_conn, "slot_chat")
+
+        if mode == "a0_uncensored_strong":
+            ctx.fleet_mode["transitioning"] = True
+            ctx.fleet_mode["active"] = "a0_uncensored_strong"
+            await ctx.triggers.sync_pins(
+                ctx,
+                event="fleet_mode_a0_uncensored",
+                reason_code="a0_uncensored_strong_activated",
+            )
+            uncensored_prof = watcher.cfg.profile_for_model("uncensored") if watcher is not None else None
+            if watcher is not None and uncensored_prof:
+                watcher.set_override_profile(uncensored_prof)
+                watcher.reset_retry_budget()
+                await watcher.refresh_desired()
+            ctx.fleet_mode["transitioning"] = bool(watcher is not None and watcher.swapping)
+        else:
+            ctx.fleet_mode["transitioning"] = True
+            if watcher is not None:
+                default_target = watcher._read_recent_desired() or watcher._default_desired()
+                if watcher.loaded and watcher.loaded != default_target:
+                    watcher._override_profile = watcher.loaded
+                watcher.set_override_profile(None)
+                watcher.reset_retry_budget()
+                await watcher.refresh_desired()
+            desired_gpu = (
+                (watcher.read_desired() or watcher.cfg.default_profile)
+                if watcher is not None
+                else None
+            )
+            if watcher is None or (not watcher.swapping and watcher.loaded == desired_gpu):
+                await _complete_balanced_transition(ctx)
+            else:
+                asyncio.create_task(_complete_balanced_transition(ctx))
+
+    if wait and ctx.hermes_watcher is not None:
+        watcher = ctx.hermes_watcher
+        expected = (
+            (watcher.cfg.profile_for_model("uncensored") or "uncensored")
+            if mode == "a0_uncensored_strong"
+            else (watcher.read_desired() or watcher.cfg.default_profile)
+        )
+        deadline = time.monotonic() + max(1.0, min(240.0, float(timeout_seconds)))
+        while time.monotonic() < deadline:
+            if not watcher.swapping and watcher.loaded == expected and ctx.fleet_mode.get("active") == mode:
+                break
+            if watcher.failure_code and not watcher.swapping:
+                break
+            await asyncio.sleep(0.4)
+
+    return _fleet_mode_payload(ctx)
+
+
+async def fleet_mode_get(ctx: RouterContext, request: Request) -> JSONResponse:
+    return JSONResponse(_fleet_mode_payload(ctx))
+
+
+async def fleet_mode_set(ctx: RouterContext, request: Request) -> Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "invalid_request_body"}, status_code=400)
+    mode = str(body.get("mode") or "").strip().lower()
+    if mode not in _VALID_FLEET_MODES:
+        return JSONResponse(
+            {"error": "invalid_mode", "allowed": sorted(_VALID_FLEET_MODES)},
+            status_code=422,
+        )
+    wait = bool(body.get("wait", False))
+    try:
+        timeout_s = float(body.get("timeout_seconds", 180.0))
+    except (TypeError, ValueError):
+        timeout_s = 180.0
+    try:
+        payload = await apply_fleet_mode(ctx, mode, wait=wait, timeout_seconds=timeout_s)
+    except FleetControlError as exc:
+        return _openai_error(exc.message, exc.code, exc.status_code, error_type="server_error")
+    return JSONResponse(payload)
+
+
+async def fleet_triggers_get(ctx: RouterContext, request: Request) -> JSONResponse:
+    await ctx.triggers.evaluate_idle(ctx)
+    return JSONResponse(ctx.triggers.snapshot(ctx))
+
+
+async def fleet_triggers_event(ctx: RouterContext, request: Request) -> Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "invalid_request_body"}, status_code=400)
+    try:
+        snap = await ctx.triggers.handle_explicit_event(
+            ctx,
+            event=str(body.get("event") or ""),
+            harness=body.get("harness"),
+        )
+    except ValueError as exc:
+        return JSONResponse({"error": "invalid_trigger_event", "detail": str(exc)}, status_code=422)
+    except FleetControlError as exc:
+        return _openai_error(exc.message, exc.code, exc.status_code, error_type="server_error")
+    return JSONResponse(snap)
+
+
+async def _run_fleet_calculator(
+    ctx: RouterContext,
+    *,
+    raw_workloads: Any = None,
+    gpu_profile: str | None = None,
+    use_live_hardware: bool = True,
+    hardware_override: Dict[str, Any] | None = None,
+) -> Response:
+    import yaml
+
+    from local_model_router.helpers.compute_calculator import (
+        parse_workloads_spec,
+        solve_fleet_allocation,
+    )
+
+    try:
+        parsed_workloads = parse_workloads_spec(raw_workloads) if raw_workloads is not None else None
+    except (ValueError, TypeError) as exc:
+        return JSONResponse({"error": "invalid_workloads", "detail": str(exc)}, status_code=422)
+
+    try:
+        with open(ctx.observer.config_path, encoding="utf-8") as fh:
+            fleet_conf = yaml.safe_load(fh) or {}
+    except Exception:
+        fleet_conf = {}
+
+    models_dir = (
+        str(ctx.setup_engine._read_json(ctx.setup_engine.settings_path).get("models_dir") or "").strip()
+        or os.environ.get("LLAMA_MODELS_DIR", "").strip()
+        or str((fleet_conf.get("global") or {}).get("models_dir", "") or "").strip()
+        or str(ctx.setup_engine.models_dir)
+    )
+
+    gpu_profiles = ctx.gpu_cfg.profiles if ctx.gpu_cfg is not None else None
+    gpu_slot_id = ctx.gpu_cfg.slot_id if ctx.gpu_cfg is not None else "slot_chat"
+    active_loaded = ctx.hermes_watcher.loaded if ctx.hermes_watcher is not None else None
+    resolved_profile = active_loaded or (ctx.gpu_cfg.default_profile if ctx.gpu_cfg is not None else None)
+    hypothetical_gpu_swap = False
+
+    if gpu_profile is not None and str(gpu_profile).strip():
+        req_prof = str(gpu_profile).strip()
+        if ctx.gpu_cfg is not None:
+            matched = ctx.gpu_cfg.profile_for_model(req_prof)
+            if not matched:
+                return JSONResponse(
+                    {"error": "invalid_gpu_profile", "allowed": sorted(ctx.gpu_cfg.profiles.keys())},
+                    status_code=422,
+                )
+            resolved_profile = matched
+            hypothetical_gpu_swap = (active_loaded is not None and matched != active_loaded)
+        else:
+            resolved_profile = req_prof
+
+    healthy_ids: set[str] | None = None
+    live_hw: Dict[str, Any] | None = None
+    if use_live_hardware:
+        slots_health, (_vram, compute_dict) = await asyncio.gather(
+            ctx.observer.get_slots_health(),
+            ctx.compute_status(),
+        )
+        healthy_ids = {
+            str(s.get("id") or "")
+            for s in slots_health
+            if isinstance(s, dict) and (s.get("health") == "healthy" or s.get("healthy") is True)
+        }
+        if isinstance(compute_dict, dict) and compute_dict.get("available"):
+            live_hw = dict(compute_dict)
+            if hypothetical_gpu_swap:
+                healthy_ids.discard(gpu_slot_id)
+                if live_hw.get("gpus"):
+                    live_hw["gpus"] = [
+                        {**g, "free_vram_mb": g.get("total_vram_mb", 0), "used_vram_mb": 0}
+                        for g in live_hw["gpus"]
+                        if isinstance(g, dict)
+                    ]
+        elif hypothetical_gpu_swap:
+            healthy_ids.discard(gpu_slot_id)
+
+    hw_cfg = dict(fleet_conf.get("hardware") or {})
+    if isinstance(hardware_override, dict):
+        hw_cfg.update(hardware_override)
+
+    result = await asyncio.to_thread(
+        solve_fleet_allocation,
+        slots=fleet_conf.get("active_slots") or ctx.observer.get_slots(),
+        slot_defaults=fleet_conf.get("slot_defaults"),
+        gpu_profiles=gpu_profiles,
+        gpu_slot_id=gpu_slot_id,
+        loaded_gpu_profile=resolved_profile,
+        healthy_slot_ids=healthy_ids,
+        hardware_cfg=hw_cfg,
+        context_policy=fleet_conf.get("context_policy"),
+        live_hardware=live_hw,
+        workloads=parsed_workloads,
+        models_dir=models_dir or None,
+    )
+    return JSONResponse(result)
+
+
+async def fleet_calculator_get(ctx: RouterContext, request: Request) -> Response:
+    raw_wl = request.query_params.get("workloads")
+    prof = request.query_params.get("profile") or request.query_params.get("gpu_profile")
+    live_param = str(request.query_params.get("live", "1")).strip().lower()
+    use_live = live_param not in {"0", "false", "no"}
+    return await _run_fleet_calculator(
+        ctx,
+        raw_workloads=raw_wl,
+        gpu_profile=prof,
+        use_live_hardware=use_live,
+    )
+
+
+async def fleet_calculator_post(ctx: RouterContext, request: Request) -> Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "invalid_request_body"}, status_code=400)
+    hw_override = body.get("hardware_override")
+    if hw_override is not None and not isinstance(hw_override, dict):
+        return JSONResponse({"error": "invalid_hardware_override"}, status_code=422)
+    return await _run_fleet_calculator(
+        ctx,
+        raw_workloads=body.get("workloads"),
+        gpu_profile=body.get("gpu_profile") or body.get("profile"),
+        use_live_hardware=bool(body.get("use_live_hardware", True)),
+        hardware_override=hw_override,
+    )
+
+
 async def openapi_spec(_ctx: RouterContext, request: Request) -> JSONResponse:
     from .openapi_spec import build_openapi_spec
 
@@ -682,6 +1118,13 @@ def build_fleet_routes(ctx: RouterContext) -> list[Route]:
         Route("/routing/preview", ctx.protected(ctx.bind(routing_preview))),
         Route("/health/slots", ctx.protected(ctx.bind(health_slots))),
         Route("/fleet/status", ctx.protected(ctx.bind(fleet_status))),
+        Route("/fleet/workload-events", ctx.protected(ctx.bind(fleet_workload_event)), methods=["POST"]),
+        Route("/fleet/mode", ctx.protected(ctx.bind(fleet_mode_get))),
+        Route("/fleet/mode", ctx.protected(control_gated(ctx, ctx.bind(fleet_mode_set))), methods=["POST"]),
+        Route("/fleet/triggers", ctx.protected(ctx.bind(fleet_triggers_get))),
+        Route("/fleet/triggers/event", ctx.protected(control_gated(ctx, ctx.bind(fleet_triggers_event))), methods=["POST"]),
+        Route("/fleet/calculator", ctx.protected(ctx.bind(fleet_calculator_get))),
+        Route("/fleet/calculator", ctx.protected(ctx.bind(fleet_calculator_post)), methods=["POST"]),
         Route("/fleet/agents", ctx.protected(ctx.bind(fleet_agents))),
         Route("/fleet/agents/register", ctx.protected(ctx.bind(fleet_agents_register)), methods=["POST"]),
         Route("/fleet/start", ctx.protected(control_gated(ctx, ctx.bind(fleet_start_all))), methods=["POST"]),

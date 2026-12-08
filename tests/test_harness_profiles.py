@@ -192,12 +192,26 @@ def test_committed_profiles_cover_current_harnesses_and_claude_adapter():
     path = Path(__file__).resolve().parents[1] / "conf" / "harnesses.yaml"
     profiles = HarnessProfiles.load(path)
     assert {item.harness_id for item in profiles.list_profiles()} == {
-        "a0_scribe", "agent_zero", "claude_code_local", "hermes", "pi",
+        "a0_scribe", "agent_zero", "claude_code_local", "hermes", "opencode", "pi", "scribe",
     }
+    opencode = setup_manifest(
+        profiles.get("opencode"),
+        auth_required=False,
+        capabilities_by_connection={"default": {"tools": True, "vision": False, "json_mode": True}},
+        context_by_connection={"default": 65536},
+    )
+    oc = opencode["setup"]
+    assert oc["format"] == "jsonc"
+    assert '"model": "imperium/local"' in oc["content"]
+    assert '"baseURL": "http://127.0.0.1:9000/harnesses/opencode/v1"' in oc["content"]
+    assert '"tools": true' in oc["content"] and '"context": 65536' in oc["content"]
+    assert "{env:ROUTER_API_KEY}" in oc["content"]
+    assert '"npm": "@ai-sdk/openai-compatible"' in oc["content"]
     hermes_model = profiles.resolve("hermes").model
     assert hermes_model, "hermes must pin a concrete model"
     assert not hermes_model.startswith("ollama/"), "Hermes pin should be local fleet or explicit upstream, not local Ollama GGUF serving"
-    assert profiles.resolve("agent_zero", "utility").model.startswith("dmr/")
+    assert profiles.resolve("agent_zero", "chat").model == "slot_chat"
+    assert profiles.resolve("agent_zero", "utility").model == "slot_chat"
     assert profiles.resolve("a0_scribe").model == "scribe"
     agent_zero = setup_manifest(profiles.get("agent_zero"), auth_required=False)
     assert agent_zero["setup"]["target"] == "Agent Zero v2.7 Model Presets"

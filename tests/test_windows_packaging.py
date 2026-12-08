@@ -7,11 +7,16 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_launchers_persist_settings_and_identify_the_router():
+    setup = (ROOT / "SETUP.bat").read_text(encoding="utf-8")
     start = (ROOT / "START.bat").read_text(encoding="utf-8")
     stop = (ROOT / "STOP.bat").read_text(encoding="utf-8")
 
+    assert "sys.version_info >= (3, 10)" in setup
+    assert 'call "%~dp0STOP.bat"' in setup
     assert '%IMPERIUM_HOME%\\.env' in start
     assert '%IMPERIUM_HOME%\\.env' in stop
+    assert 'if "%PROBE_HOST%"=="0.0.0.0" set "PROBE_HOST=127.0.0.1"' in start
+    assert "imperium_autostart.ps1" in stop and "-Action disable" in stop
     assert "$health.service -eq 'lmm-router-observer'" in start
     assert '"%PYTHON%" -m local_model_router shutdown' in stop
     assert "Get-NetTCPConnection" not in stop

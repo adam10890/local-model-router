@@ -4,8 +4,34 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Hermes GPU profiles carry optional `reasoning_default` (`off` / `low` /
+  `medium` / `high`, default `off`) and `reasoning_efforts`. The built-in map
+  sends llama.cpp `chat_template_kwargs.enable_thinking` plus a thinking
+  budget of 1024 / 8192 / 32768. `compaction_threshold_ratio` defaults to
+  `0.70`. Older profile files still load. `GET /v1/models` reports the
+  profile's tools, vision, JSON, reasoning support and default, measured
+  context, and compaction threshold in tokens on `ornith`, `uncensored`, and
+  `local`. `local` follows the loaded profile and refreshes on every swap.
+  The fields stay under `capabilities` and `meta`. Package version `0.19.0`.
+  Chat requests do not apply the effort map yet.
+- Host `scribe` harness (`/harnesses/scribe/v1`) pinned to the dedicated `scribe`
+  slot for Hermes, Pi, and delegated CLI workers; it shares the `local:scribe`
+  lane with Docker's `a0_scribe` (`docs/scribe-integration.md`).
+- `integrations/hermes/delegated-worker/` skill: privacy-gated background CLI
+  workers (Pi local by default; Claude/Codex only after the disclosure gate, with
+  secrets, personal, operator-data, and security-surface findings never
+  overridable), tracked in the maakav task tracker and Pen & Paper.
+- OpenCode harness profile: `conf/harnesses.yaml` gains `opencode`, routed at
+  `/harnesses/opencode/v1`, and its setup manifest emits an OpenCode V2
+  `opencode.jsonc` provider (`imperium/local`, key from `{env:ROUTER_API_KEY}`)
+  with a V1 snippet for 1.x pins. Lets OpenCode and runtimes that drive it
+  (e.g. Harness2) run on the local fleet. Package version `0.20.0`.
+
 ### Changed
 
+- The committed `pi` harness now pins `slot_chat` instead of `utility_cpu`.
 - Managed Windows `llama.cpp` runtime pin updated to `b12359`, the rolling binary
   build corresponding to upstream `llama.cpp` `v1.0.0` (CUDA 12.4 assets, driver
   floor `551.61` preserved):
@@ -66,6 +92,58 @@ All notable changes to this project are documented here.
 
 ### Added
 
+- `GET /fleet/status` reports `compute.console_input_age_ms`, the milliseconds
+  since the last input in the active Windows console session. A verified `0`
+  stays `0`. `null` means the session or measurement could not be verified,
+  including an ambiguous tick pair in either direction across zero and a
+  console session that changes during the read. `last_tick=0` with
+  `now_tick=0xFFFFFFFF` stays `null`. A genuine short rollover stays numeric.
+  The snapshot stores that age only.
+- `GET /fleet/status` `tier_proposal` reports the tier change Imperium would
+  propose and the reason, in observation mode. Inputs are distinct fresh
+  hardware samples, a verified runtime compute tier when published, a
+  read-only ready-work source when configured, and managed reservations such
+  as a Studio lease. No demand source stays `demand_unknown`. A cached
+  snapshot does not count as a new stable sample. The five-second foreground
+  yield window is an observation assumption; ADR 0009 does not define it.
+  The router does not apply the proposal. Samples are ordered by
+  measurement time, so an older sample that arrives late does not hide a
+  newer foreground reading or advance promotion.
+- `GET /fleet/status` `workload_forecast` estimates a CPU, RAM, GPU, and
+  VRAM headroom range from bounded local statistics and can name
+  `stage_scoped_inputs`. Studio job intent and phase events are the first
+  signal. Game launch and long Hermes jobs are recognized only from a
+  verified signal. No signal stays `forecast_unknown`. Replay compares the
+  range with a later reading and reports an overly optimistic estimate and
+  its lead time. `observation_sources` names the configured readers and
+  stays `absent` when a reader is not wired. The forecast does not prepare
+  files, switch models, or dispatch work. A running phase adds only the
+  increase over its measured contribution. One replayed run, a single
+  recent run, and an expired signal stay unconfirmed. Usable preparation
+  lead is the observed interval after forecast time, and only when the
+  forecast names a preparation step. `slot_operation_snapshot` does not
+  supply Studio phase demand, so an unwired status stays `forecast_unknown`.
+  Usable preparation lead stops at the first verified resource-pressure
+  event. A prepare forecast whose free VRAM is still 20,000 MiB 600 seconds
+  later is a false alert and earns no usable lead. An isolated
+  `StudioLifecycle` can learn bounded renderer aggregates from a simulated
+  completion and feed a later intent. Prompt-id deduplication stays inside
+  the 32-attempt window. Terminal completion or failure closes only the
+  matching intent, so a finished job is not an upcoming forecast. An
+  isolated test drives ImperiumStudio `cmd_run` with the renderer and GPU
+  lease stubbed. The active Studio checkout is unchanged. The route does
+  not run `studio.py` or take the GPU lease.
+- Protected `POST /fleet/workload-events` accepts Studio intent, completion,
+  failure, and duplicate events from a separate local process. Delivery is
+  counted apart from learning. Unknown resource attribution does not enter
+  the learned history. `GET /fleet/status` `workload_events` reports the
+  accepted, learned, and duplicate counts. The package version for this
+  additive surface is `0.17.0`. The workload-event route rejects a write
+  when the bearer key is missing or unconfigured, returns 4xx for an
+  invalid event field type, and does not learn a completion after a
+  recorded failure of the same attempt. A replayed intent for a retained
+  failed or completed attempt is a duplicate and leaves the newer open
+  intent in place. Other fleet routes keep their existing authentication.
 - Optional `harness_pin_drift` configuration alert in `GET /ui/status`
   (`local_model_router/service/readiness.py`, `routes_setup.py`) surfacing
   pinned harness connections whose target model is not currently loaded or

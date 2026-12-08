@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import socket
 import sqlite3
 import time
@@ -32,6 +33,29 @@ _LEASE_WAIT_ENV = "IMPERIUM_LEASE_WAIT_SECONDS"
 _MAX_LEASE_WAIT_SECONDS = 840.0
 _LEASE_POLL_SECONDS = 1.0
 
+# Omitted profiles stay "off" so an old file does not start advertising thinking.
+DEFAULT_REASONING_DEFAULT = "off"
+REASONING_LEVELS = ("off", "low", "medium", "high")
+# Same ratio context planning uses when it bounds history.
+DEFAULT_COMPACTION_THRESHOLD_RATIO = 0.70
+# Model-agnostic llama.cpp fragments. enable_thinking is the switch most
+# Jinja templates honor. thinking_budget is a hint for templates that read it;
+# templates that do not know the key ignore it. off sends no thinking budget.
+DEFAULT_REASONING_EFFORTS: dict[str, dict[str, Any]] = {
+    "off": {"chat_template_kwargs": {"enable_thinking": False}},
+    "low": {"chat_template_kwargs": {"enable_thinking": True, "thinking_budget": 1024}},
+    "medium": {"chat_template_kwargs": {"enable_thinking": True, "thinking_budget": 8192}},
+    "high": {"chat_template_kwargs": {"enable_thinking": True, "thinking_budget": 32768}},
+}
+_LAUNCH_EXCLUDED_KEYS = {
+    "default_max_tokens",
+    "chat_template_path",
+    "reasoning_default",
+    "reasoning_efforts",
+    "supported_reasoning_efforts",
+    "compaction_threshold_ratio",
+}
+
 
 def _clamp_lease_wait(raw: Any) -> float:
     try:
@@ -55,6 +79,41 @@ _HERMES_TO_PROFILE = {
     "uncensored": "qwen38_27b",
     "qwen38_27b": "qwen38_27b",
 }
+_PROFILE_EQUIVALENTS: dict[str, tuple[str, ...]] = {
+    "local": ("local", "ornith"),
+    "ornith": ("local", "ornith"),
+    "uncensored": ("uncensored", "qwen38_27b"),
+    "qwen38_27b": ("uncensored", "qwen38_27b"),
+}
+_EFFORT_LADDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+_ROUTER_ONLY_PROFILE_KEYS = {"default_max_tokens", "supported_reasoning_efforts"}
+_JINJA_EFFORT_ALLOWLIST_RE = re.compile(
+    r"reasoning_effort[^\n{};]*?\bin\s*[\(\[]([^\)\]]+)[\)\]]",
+    re.IGNORECASE,
+)
+
+
+def extract_template_reasoning_efforts(
+    chat_template: str = "",
+    extra_args: tuple[Any, ...] | list[Any] = (),
+) -> Optional[tuple[str, ...]]:
+    """Infer supported reasoning_effort values from llama-server args or Jinja template."""
+    args = [str(item).strip().lower() for item in (extra_args or ())]
+    for idx, token in enumerate(args):
+        if token == "--reasoning=off" or (token == "--reasoning" and idx + 1 < len(args) and args[idx + 1] == "off"):
+            return ("none",)
+    if not isinstance(chat_template, str) or not chat_template:
+        return None
+    match = _JINJA_EFFORT_ALLOWLIST_RE.search(chat_template)
+    if not match:
+        return None
+    found = {
+        item.strip().lower()
+        for item in re.findall(r"['\"]([a-zA-Z0-9_-]+)['\"]", match.group(1))
+        if item.strip().lower() in _EFFORT_LADDER
+    }
+    ordered = tuple(level for level in _EFFORT_LADDER if level in found)
+    return ordered or None
 _NON_RETRYABLE_START_CODES = {
     "invalid_slot_name",
     "model_missing",
@@ -74,10 +133,21 @@ SleepFn = Callable[[float], Awaitable[None]]
 
 
 def _log_profile_name(profile_id: Optional[str]) -> str:
-    for name in ("local", "uncensored"):
-        if profile_id == _HERMES_TO_PROFILE[name]:
-            return name
+    if profile_id in {"local", "ornith"}:
+        return "local"
+    if profile_id in {"uncensored", "qwen38_27b"}:
+        return "uncensored"
     return profile_id or "none"
+
+
+def resolve_profile_key(name: Optional[str], profiles: dict[str, Any]) -> Optional[str]:
+    raw = str(name or "").strip().lower()
+    if not raw or "/" in raw:
+        return None
+    for candidate in _PROFILE_EQUIVALENTS.get(raw, (raw,)):
+        if candidate in profiles:
+            return candidate
+    return None
 
 
 def normalize_hermes_model(name: str) -> Optional[str]:
@@ -160,22 +230,21 @@ def match_loaded_profile(hint: str, profiles: dict[str, dict[str, Any]]) -> Opti
     text = str(hint or "").strip().lower()
     if not text:
         return None
-    mapped = normalize_hermes_model(text)
-    if mapped in profiles:
-        return mapped
-    if text in profiles:
-        return text
+    resolved = resolve_profile_key(text, profiles)
+    if resolved:
+        return resolved
     for profile_id, profile in profiles.items():
         path = str(profile.get("model_path") or "").replace("\\", "/").lower()
         stem = Path(path).stem.lower()
+        parts = {part.lower() for part in Path(path).parts if part}
         model_id = str(profile.get("model_id") or "").lower()
-        if text in {stem, model_id, profile_id.lower()} or (stem and stem in text):
+        if text in {stem, model_id, profile_id.lower()} | parts or (stem and stem in text):
             return profile_id
     return None
 
 
 def public_hermes_model_ids() -> tuple[str, ...]:
-    return ("ornith", "uncensored", "local")
+    return ("local", "uncensored")
 
 
 def pin_extra_ids(profiles: dict[str, dict[str, Any]]) -> set[str]:
@@ -186,6 +255,116 @@ def pin_extra_ids(profiles: dict[str, dict[str, Any]]) -> set[str]:
         if model_id:
             ids.add(model_id)
     return ids
+
+
+def profile_bool(profile: Optional[dict[str, Any]], key: str, default: bool = False) -> bool:
+    if not isinstance(profile, dict):
+        return default
+    value = profile.get(key)
+    return value if isinstance(value, bool) else default
+
+
+def _compaction_ratio(value: Any) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_COMPACTION_THRESHOLD_RATIO
+    if not math.isfinite(parsed) or parsed <= 0 or parsed > 1:
+        return DEFAULT_COMPACTION_THRESHOLD_RATIO
+    return parsed
+
+
+def _reasoning_default(value: Any) -> str:
+    level = str(value or "").strip().lower()
+    if level in REASONING_LEVELS:
+        return level
+    return DEFAULT_REASONING_DEFAULT
+
+
+def _copy_efforts(source: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    copied: dict[str, dict[str, Any]] = {}
+    for level, spec in source.items():
+        kwargs = spec.get("chat_template_kwargs")
+        effort = dict(spec)
+        if isinstance(kwargs, dict):
+            effort["chat_template_kwargs"] = dict(kwargs)
+        copied[level] = effort
+    return copied
+
+
+def _reasoning_efforts(value: Any) -> dict[str, dict[str, Any]]:
+    efforts = _copy_efforts(DEFAULT_REASONING_EFFORTS)
+    if not isinstance(value, dict):
+        return efforts
+    for key, spec in value.items():
+        level = str(key).strip().lower()
+        if level in REASONING_LEVELS and isinstance(spec, dict):
+            efforts[level] = spec
+    return efforts
+
+
+def normalize_gpu_profile(raw: dict[str, Any]) -> dict[str, Any]:
+    """Fill optional reasoning and compaction fields. Old profiles still load."""
+    profile = dict(raw)
+    profile["supports_tools"] = profile_bool(raw, "supports_tools")
+    profile["supports_vision"] = profile_bool(raw, "supports_vision")
+    profile["supports_json_mode"] = profile_bool(raw, "supports_json_mode")
+    profile["reasoning_default"] = _reasoning_default(raw.get("reasoning_default"))
+    profile["reasoning_efforts"] = _reasoning_efforts(raw.get("reasoning_efforts"))
+    profile["compaction_threshold_ratio"] = _compaction_ratio(
+        raw.get("compaction_threshold_ratio", DEFAULT_COMPACTION_THRESHOLD_RATIO)
+    )
+    return profile
+
+
+def hermes_profile_for_listing(cfg: HermesGpuConfig, model_id: str, loaded: Optional[str]) -> Optional[str]:
+    """`local` follows the loaded GGUF. Other ids keep their own profile."""
+    if model_id == "local" and loaded in cfg.profiles:
+        return loaded
+    return cfg.profile_for_model(model_id)
+
+
+def describe_hermes_profile(
+    profile: dict[str, Any],
+    *,
+    profile_id: Optional[str],
+    effective_n_ctx: Any = None,
+    context_source: Optional[str] = None,
+    live: bool = False,
+) -> dict[str, Any]:
+    """OpenAI-compatible facts for one Hermes profile. Extra keys stay under meta."""
+    normalized = normalize_gpu_profile(profile)
+    measured = _positive_int(effective_n_ctx) if live else None
+    configured = _positive_int(normalized.get("context_size"))
+    token_base = measured if measured is not None else configured
+    ratio = normalized["compaction_threshold_ratio"]
+    # Thousandths keep a two-decimal ratio exact: 0.70 of 131072 is 91750 tokens.
+    supported = normalized["reasoning_default"] in {"low", "medium", "high"}
+    vision = normalized["supports_vision"]
+    return {
+        "capabilities": {
+            "tools": normalized["supports_tools"],
+            "vision": vision,
+            "json_mode": normalized["supports_json_mode"],
+            "reasoning": supported,
+        },
+        "context_size": measured,
+        "meta": {
+            "hermes_gpu": True,
+            "hermes_profile": profile_id,
+            "configured_n_ctx": normalized.get("context_size"),
+            "effective_n_ctx": measured,
+            "context_source": context_source if measured else None,
+            "supports_vision": vision,
+            "vision_note": None if vision else "No mmproj is loaded in this profile",
+            "reasoning": {
+                "supported": supported,
+                "default": normalized["reasoning_default"],
+            },
+            "compaction_threshold_ratio": ratio,
+            "compaction_threshold_tokens": (token_base * int(round(ratio * 1000))) // 1000 if token_base else None,
+        },
+    }
 
 
 @dataclass
@@ -201,18 +380,19 @@ class HermesGpuConfig:
     drain_notice_seconds: float = 60.0
     max_start_attempts: int = 3
     retry_backoff_seconds: tuple[float, ...] = (15.0, 60.0)
-    default_profile: str = "ornith"
+    default_profile: str = "local"
     swap_wait_seconds: float = 0.0
     lease_wait_seconds: float = 0.0
+    probed_reasoning_efforts: dict[str, tuple[str, ...]] = field(default_factory=dict, repr=False)
 
     @property
     def state_path(self) -> Path:
         return self.config_path.parent / "hermes_gpu_state.json"
 
     def profile_for_model(self, model: Optional[str]) -> Optional[str]:
-        mapped = normalize_hermes_model(str(model or ""))
-        if mapped in self.profiles:
-            return mapped
+        resolved = resolve_profile_key(model, self.profiles)
+        if resolved:
+            return resolved
         return match_loaded_profile(str(model or ""), self.profiles)
 
     def default_max_tokens(self, model: Optional[str]) -> Optional[int]:
@@ -222,6 +402,60 @@ class HermesGpuConfig:
             return max(1, int(value)) if value is not None else None
         except (TypeError, ValueError):
             return None
+
+    def trust_tier(self, model: Optional[str]) -> Optional[str]:
+        profile_id = self.profile_for_model(model)
+        value = str((self.profiles.get(profile_id or "") or {}).get("trust_tier") or "").strip()
+        return value or None
+
+    def supported_reasoning_efforts(self, model: Optional[str]) -> Optional[tuple[str, ...]]:
+        profile_id = self.profile_for_model(model)
+        if not profile_id:
+            return None
+        profile = self.profiles.get(profile_id) or {}
+        raw = profile.get("supported_reasoning_efforts")
+        if isinstance(raw, list) and raw:
+            valid = tuple(
+                str(item).strip().lower()
+                for item in raw
+                if str(item).strip().lower() in _EFFORT_LADDER
+            )
+            if valid:
+                return valid
+        if profile_id in self.probed_reasoning_efforts:
+            return self.probed_reasoning_efforts[profile_id]
+        template_text = ""
+        template_path = str(profile.get("chat_template_path") or "").strip()
+        if template_path:
+            try:
+                template_text = Path(template_path).read_text(encoding="utf-8")
+            except OSError:
+                template_text = ""
+        inferred = extract_template_reasoning_efforts(
+            template_text,
+            list(profile.get("extra_args") or []),
+        )
+        if inferred:
+            self.probed_reasoning_efforts[profile_id] = inferred
+        return inferred
+
+    def clamp_reasoning_effort(self, model: Optional[str], effort: Any) -> Optional[str]:
+        if not isinstance(effort, str) or not effort.strip():
+            return None
+        norm = effort.strip().lower()
+        supported = self.supported_reasoning_efforts(model)
+        if not supported or norm in supported:
+            return None
+        if norm == "none":
+            return None
+        if norm not in _EFFORT_LADDER:
+            return supported[-1]
+        idx = _EFFORT_LADDER.index(norm)
+        lower_or_equal = [item for item in _EFFORT_LADDER[: idx + 1] if item in supported]
+        if lower_or_equal:
+            return lower_or_equal[-1]
+        higher = [item for item in _EFFORT_LADDER[idx + 1 :] if item in supported]
+        return higher[0] if higher else None
 
 
 def default_hermes_home() -> Path:
@@ -264,9 +498,7 @@ def load_hermes_gpu_config(path: Path, fleet_config_path: str | os.PathLike[str]
         )
     except (TypeError, ValueError):
         backoff = (15.0, 60.0)
-    default_profile = str(data.get("default_profile") or "ornith")
-    if default_profile not in profiles:
-        default_profile = next(iter(profiles))
+    default_profile = resolve_profile_key(data.get("default_profile") or "local", profiles) or next(iter(profiles))
     env_wait = os.environ.get(_SWAP_WAIT_ENV)
     if env_wait is None:
         env_wait = os.environ.get(_SWAP_WAIT_LEGACY_ENV)
@@ -285,7 +517,11 @@ def load_hermes_gpu_config(path: Path, fleet_config_path: str | os.PathLike[str]
             os.environ.get(_LEASE_WAIT_ENV) or data.get("lease_wait_seconds", 0.0)
         ),
         hermes_home=home,
-        profiles={str(key): dict(value) for key, value in profiles.items() if isinstance(value, dict)},
+        profiles={
+            str(key): normalize_gpu_profile(value)
+            for key, value in profiles.items()
+            if isinstance(value, dict)
+        },
         path=path,
         config_path=Path(fleet_config_path),
     )
@@ -381,8 +617,11 @@ class HermesModelWatcher:
     _base_slot_config: Optional[dict[str, Any]] = field(default=None, init=False, repr=False)
     _last_working_config: Optional[dict[str, Any]] = field(default=None, init=False, repr=False)
     _blocked_target: Optional[str] = field(default=None, init=False, repr=False)
+    _override_profile: Optional[str] = field(default=None, init=False, repr=False)
+    _release_to_default: bool = field(default=False, init=False, repr=False)
     _profile_source: Optional[bytes] = field(default=None, init=False, repr=False)
     _observed_model: Optional[str] = field(default=None, init=False, repr=False)
+    _live_model_id: Optional[str] = field(default=None, init=False, repr=False)
     _operation_started: Optional[float] = field(default=None, init=False, repr=False)
     _published_profile: Optional[str] = field(default=None, init=False, repr=False)
     _published_context: tuple[Optional[int], Optional[str]] = field(
@@ -395,7 +634,7 @@ class HermesModelWatcher:
 
     def __post_init__(self) -> None:
         state = _read_state(self.cfg.state_path)
-        last = str(state.get("profile_id") or "")
+        last = resolve_profile_key(state.get("profile_id"), self.cfg.profiles)
         if last in self.cfg.profiles:
             self.last_working = last
         self.load_generation = _positive_int(state.get("load_generation")) or 0
@@ -462,7 +701,8 @@ class HermesModelWatcher:
             "effective_n_ctx": self.effective_n_ctx,
             "context_source": self.context_source,
             "load_generation": self.load_generation,
-            "supports_vision": False,
+            "override_profile": self._override_profile,
+            "supports_vision": profile_bool(self.cfg.profiles.get(self.loaded or ""), "supports_vision"),
         }
 
     def retry_response(self) -> Optional[tuple[str, int]]:
@@ -621,8 +861,7 @@ class HermesModelWatcher:
             return False
         profile_keys = {
             key for profile in (*previous_profiles.values(), *refreshed.profiles.values()) for key in profile
-        }
-        profile_keys.discard("default_max_tokens")
+        } - _ROUTER_ONLY_PROFILE_KEYS
         current = dict(getattr(self._manager(), "_slot_configs", {}).get(self.cfg.slot_id) or {})
         self._base_slot_config = {
             key: value for key, value in current.items() if key not in profile_keys
@@ -654,15 +893,18 @@ class HermesModelWatcher:
         manager = self._manager()
         if self._base_slot_config is None:
             current = dict(manager._slot_configs[self.cfg.slot_id])
-            profile_keys = {key for profile in self.cfg.profiles.values() for key in profile}
-            profile_keys.discard("default_max_tokens")
+            profile_keys = {key for profile in self.cfg.profiles.values() for key in profile} - _ROUTER_ONLY_PROFILE_KEYS
             self._base_slot_config = {key: value for key, value in current.items() if key not in profile_keys}
         profile = {
             key: value
             for key, value in self.cfg.profiles[profile_id].items()
-            if key not in {"default_max_tokens", "chat_template_path"}
+            if key not in _LAUNCH_EXCLUDED_KEYS
         }
         template = str(self.cfg.profiles[profile_id].get("chat_template_path") or "").strip()
+        if not profile.get("model_id") and profile.get("model_path"):
+            stem = display_model_stem(str(profile["model_path"]))
+            if stem:
+                profile["model_id"] = stem
         args = list(profile.get("extra_args") or [])
         if template and "--chat-template-file" not in args:
             args.extend(["--chat-template-file", template])
@@ -710,7 +952,15 @@ class HermesModelWatcher:
             self._clear_loaded_runtime()
             return None
         self._observed_model = display_model_stem(process_hint) or None
+        raw_live = str(result.get("model") or "").strip()
+        self._live_model_id = raw_live or self._observed_model
         profile = self.cfg.profiles[matched]
+        inferred_efforts = extract_template_reasoning_efforts(
+            str(result.get("chat_template") or ""),
+            list(profile.get("extra_args") or []),
+        )
+        if inferred_efforts:
+            self.cfg.probed_reasoning_efforts[matched] = inferred_efforts
         self.configured_n_ctx = _positive_int(profile.get("context_size"))
         self.effective_n_ctx = _positive_int(result.get("effective_n_ctx"))
         self.context_source = str(result.get("context_source") or "") or None
@@ -724,22 +974,50 @@ class HermesModelWatcher:
         )
         self._session_warning = error
         self._sync_warning()
-        return pick_session_model(rows)
+        return resolve_profile_key(pick_session_model(rows), self.cfg.profiles)
 
     def _default_desired(self) -> Optional[str]:
         config_path = self.cfg.hermes_home / "config.yaml"
         if config_path.is_file():
             try:
-                mapped = default_model_from_yaml(config_path.read_text(encoding="utf-8"))
+                mapped = resolve_profile_key(
+                    default_model_from_yaml(config_path.read_text(encoding="utf-8")),
+                    self.cfg.profiles,
+                )
             except (OSError, yaml.YAMLError):
                 mapped = None
             if mapped in self.cfg.profiles:
                 return mapped
-        return self.cfg.default_profile if self.cfg.default_profile in self.cfg.profiles else None
+        return resolve_profile_key(self.cfg.default_profile, self.cfg.profiles)
+
+    def set_override_profile(self, profile_id: Optional[str]) -> None:
+        resolved = resolve_profile_key(profile_id, self.cfg.profiles) if profile_id is not None else None
+        if profile_id is not None and resolved not in self.cfg.profiles:
+            raise ValueError(f"unknown GPU profile: {profile_id}")
+        profile_id = resolved
+        was_overridden = self._override_profile is not None
+        self._override_profile = profile_id
+        if was_overridden and profile_id is None:
+            self._release_to_default = True
+        elif profile_id is not None:
+            self._release_to_default = False
+        self._blocked_target = None
+        self.failure_code = None
+        self.error = None
 
     def read_desired(self) -> Optional[str]:
+        if self._override_profile in self.cfg.profiles:
+            return self._override_profile
         recent = self._read_recent_desired()
-        return recent or self.loaded or self._default_desired()
+        if recent:
+            self._release_to_default = False
+            return recent
+        if self._release_to_default:
+            default_prof = self._default_desired()
+            if self.loaded == default_prof:
+                self._release_to_default = False
+            return default_prof
+        return self.loaded or self._default_desired()
 
     async def refresh_desired(self, *, probe_loaded: bool = False) -> str:
         # An ingress refresh is allowed to update the desired session while a
@@ -1014,7 +1292,12 @@ class HermesModelWatcher:
         published_context = (self.effective_n_ctx, self.context_source)
         if self._published_profile == profile_id and self._published_context == published_context:
             return
-        model_id = str(self.cfg.profiles[profile_id].get("model_id") or profile_id)
+        model_id = str(
+            self.cfg.profiles[profile_id].get("model_id")
+            or self._live_model_id
+            or self._observed_model
+            or profile_id
+        )
         if self.pin is not None:
             self.pin(model_id)
         if self.publish_fn is not None:
@@ -1024,6 +1307,7 @@ class HermesModelWatcher:
 
     def _clear_loaded_runtime(self) -> None:
         self._observed_model = None
+        self._live_model_id = None
         self.configured_n_ctx = None
         self.effective_n_ctx = None
         self.context_source = None
@@ -1149,6 +1433,8 @@ async def _default_probe(port: int) -> dict[str, Any]:
                     if result["effective_n_ctx"]:
                         result["context_source"] = "props"
                     result["model"] = props.get("model_alias")
+                    if isinstance(props.get("chat_template"), str) and props["chat_template"]:
+                        result["chat_template"] = props["chat_template"]
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
                 pass
             if not result.get("effective_n_ctx") or not result.get("model"):

@@ -22,6 +22,7 @@ from local_model_router.disclosure import (
 from local_model_router.execution import load_execution_catalog
 from local_model_router.harnesses import HarnessProfiles
 from local_model_router.helpers.compute_monitor import scan_hardware
+from local_model_router.helpers.studio_lifecycle import StudioLifecycle
 from local_model_router.setup import SetupEngine
 from local_model_router.upstreams.registry import load_upstreams
 from .agent_library import (
@@ -44,6 +45,7 @@ from .context import (
 )
 from .fleet_control import FleetControlHandler, configured_backend, fleet_control_enabled
 from .fleet_manager import FleetQueue, FleetStore, _int_from_env
+from .harness_triggers import HarnessTriggerController, load_trigger_policy
 from .hermes_model_watcher import (
     HermesModelWatcher,
     load_hermes_gpu_config,
@@ -142,7 +144,26 @@ def create_app(
             supports_start_stop = fleet_backend in {"docker", "subprocess"}
             if shared_manager.backend_type == "subprocess":
                 shared_manager.configure_process_ownership(setup_engine.process_path)
+                for slot_name in list(getattr(shared_manager, "_slot_configs", {})):
+                    if gpu_cfg is not None and slot_name == gpu_cfg.slot_id:
+                        continue
+                    shared_manager.adopt_slot(slot_name)
                 if gpu_cfg is not None:
+                    if gpu_cfg.slot_id in getattr(shared_manager, "_slot_configs", {}):
+                        allowed_gpu_models = {
+                            os.path.normcase(os.path.realpath(str(prof.get("model_path"))))
+                            for prof in gpu_cfg.profiles.values()
+                            if prof.get("model_path")
+                        }
+                        proc_doc = setup_engine._read_json(setup_engine.process_path)
+                        slot_doc = (
+                            (proc_doc.get("slots") or {}).get(gpu_cfg.slot_id)
+                            if isinstance(proc_doc, dict) and isinstance(proc_doc.get("slots"), dict)
+                            else proc_doc
+                        )
+                        recorded_model = str((slot_doc or {}).get("model") or "")
+                        if recorded_model and os.path.normcase(os.path.realpath(recorded_model)) in allowed_gpu_models:
+                            shared_manager._slot_configs[gpu_cfg.slot_id]["model_path"] = recorded_model
                     shared_manager.adopt_slot(gpu_cfg.slot_id)
     fleet_control = FleetControlHandler(observer.config_path, manager=shared_manager)
     upstreams = load_upstreams(upstreams_path or conf_dir / "upstreams.yaml")
@@ -228,7 +249,9 @@ def create_app(
         execution_catalog=load_execution_catalog(conf_dir),
         http_client=http_client,
         models_fetch=models_fetch,
+        triggers=HarnessTriggerController(load_trigger_policy(conf_dir / "triggers.yaml")),
     )
+    ctx.studio_events = StudioLifecycle()
     ctx.intent_handler = RoutingIntentHandler(
         observer,
         upstream_rows_fn=lambda: [upstream.describe() for upstream in ctx.upstreams],
@@ -273,6 +296,27 @@ def create_app(
         swarm_sweep = None
         if swarm_policy.enabled:
             swarm_sweep = asyncio.create_task(ctx.swarm_registry.sweep_forever())
+        cpu_warm = None
+        if (
+            hermes_watcher is not None
+            and control_enabled
+            and supports_start_stop
+            and ctx.triggers.policy.enabled
+            and ctx.triggers.policy.warm_cpu_on_startup
+        ):
+            cpu_slot = ctx.triggers.policy.cpu_standby_slot
+
+            async def _ensure_cpu_warm() -> None:
+                if any(
+                    str(s.get("id") or "") == cpu_slot and s.get("enabled")
+                    for s in ctx.observer.get_slots()
+                ):
+                    try:
+                        await ctx.fleet_control.start_slot(cpu_slot)
+                    except Exception as exc:
+                        logger.warning("%s warm start skipped (%s)", cpu_slot, type(exc).__name__)
+
+            cpu_warm = asyncio.create_task(_ensure_cpu_warm())
         task = None
         if hermes_watcher is not None:
             task = asyncio.create_task(hermes_watcher.run())
@@ -280,6 +324,12 @@ def create_app(
         try:
             yield
         finally:
+            if cpu_warm is not None:
+                cpu_warm.cancel()
+                try:
+                    await cpu_warm
+                except asyncio.CancelledError:
+                    pass
             if swarm_sweep is not None:
                 swarm_sweep.cancel()
                 try:

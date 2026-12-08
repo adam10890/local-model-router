@@ -76,10 +76,49 @@ does not enable fleet control or start, stop, repair, or reconfigure a server.
 It also returns an additive `compute` object with a Unix timestamp, per-GPU
 MiB/utilization/temperature fields, CPU utilization, and RAM totals in MiB.
 NVIDIA data comes from `nvidia-smi`; CPU and RAM data come from `psutil`.
-Snapshots are cached for five seconds and collected outside the ASGI event
-loop. If a probe fails, fleet status remains HTTP 200 and reports explicit
-unavailable values. Hardware telemetry is local to the router host; remote
-fleet hosts are not probed.
+`compute.console_input_age_ms` is the milliseconds since the last input event
+in the active Windows console session. `0` is a verified measurement. JSON
+`null` means the session or the reading could not be verified, including a
+non-Windows host, a service session, a session mismatch, a console change
+during the read, an ambiguous tick pair whose forward arc is not strictly shorter than the opposite arc (including last tick 0 and current tick `0xFFFFFFFF`), or an API failure. A
+genuine short rollover stays a short elapsed time. The field stores
+elapsed time only. `tier_proposal` is a separate observation (`mode: observe`)
+naming the tier change Imperium would propose and why. It uses distinct fresh
+hardware samples, a verified runtime compute tier when one has been published,
+a read-only ready-work demand source when one is configured, and existing
+managed reservations such as a Studio lease. With no demand source the reason
+is `demand_unknown`. A repeated read of a cached hardware snapshot does not
+count as another stable sample. Hardware samples are ordered by
+measurement time. A foreground input age of five seconds or less is an
+observation assumption for proposing yield; ADR 0009 sets the interactive
+promotion budget and does not define that release threshold.
+Missing or stale readings do not propose a promotion. The field does not
+load, stop, pin, or dispatch work. `workload_forecast` is another
+observation: a verified Studio intent or phase, game, or Hermes signal
+plus bounded local statistics can name a preparation step. Without that
+signal the reason is `forecast_unknown`. An announced phase adds its
+historical demand. A running phase adds only the increase over demand
+already attributed to it, and missing attribution keeps the measured
+baseline. The GPU lease snapshot is not that signal. Usable preparation lead reaches
+only the first later reading in the same workload that actually crosses the
+threatened reserve; unchanged free VRAM is a false preparation alert.
+`observation_sources` reports `studio_lifecycle` when an isolated Studio
+attempt boundary is connected, and `absent` for each reader that is not
+configured. A finished attempt is not an upcoming signal.
+`POST /fleet/workload-events` accepts a loopback bearer event from a
+separate process. The route rejects the write when the bearer key is
+missing or the router has no key configured. Other fleet routes keep
+their existing authentication. An invalid event field type is rejected.
+A completion after a recorded failure does not enter the learned history.
+A replayed intent for a retained failed or completed attempt is a duplicate
+and leaves the newer open intent in place.
+`workload_events` reports delivery. A sample enters the
+learned history only when the event carries isolated measured demand.
+The forecast does not
+prepare files or change a model. Snapshots are cached for five seconds and
+collected outside the ASGI event loop. If a probe fails, fleet status remains
+HTTP 200 and reports explicit unavailable values. Hardware telemetry is local
+to the router host; remote fleet hosts are not probed.
 
 When opt-in fleet control has already initialized a managed slot,
 `GET /fleet/status` adds a safe `runtime` object to that slot. It contains
@@ -308,7 +347,7 @@ For the managed Hermes path, keep `slot_chat` infrastructure-only in
   port: 8080
   host: 127.0.0.1
   role: chat
-  hermes_gpu_profile: ornith
+  hermes_gpu_profile: local
   enabled: true
   router_mode: false
 ```
@@ -320,6 +359,27 @@ and output defaults. Keeping those fields out of the slot prevents two copies
 of `extra_args` from drifting. The one-time migration may retain one backup of
 the old local fleet config; normal swaps update only process memory and the
 small atomic state file, not YAML or per-swap backups.
+
+Each profile may also set:
+
+- `compaction_threshold_ratio`, default `0.70` when omitted or invalid.
+- `reasoning_default`: `off`, `low`, `medium`, or `high`. Omitted or unknown
+  means `off`, so an older profile file does not start advertising thinking.
+  The OBLITERATED example stays `off`.
+- `reasoning_efforts`, a map of those levels to llama.cpp request fragments.
+  The built-in map is model-agnostic: `chat_template_kwargs.enable_thinking`,
+  plus `thinking_budget` 1024 / 8192 / 32768 for low / medium / high. `off`
+  sets `enable_thinking` false. A profile replaces a level entirely; unknown
+  levels are ignored. This map is not applied to chat requests yet.
+
+`GET /v1/models` reports those facts on `ornith`, `uncensored`, and `local`.
+Tools, vision, and JSON come from the profile. Reasoning support is true when
+the default is low, medium, or high. The compaction token count uses measured
+`effective_n_ctx` while that profile is loaded, and the configured context
+otherwise. `local` shows the loaded profile after a swap, and the `ornith`
+profile when nothing is loaded. The session follower still treats the name
+`local` as the `ornith` profile. Extra fields stay under `capabilities` and
+`meta`.
 
 The watcher reads Hermes SQLite in read-only mode and considers at most 32
 open, non-archived sessions whose `COALESCE(last_activity_at, started_at)` is
@@ -360,11 +420,16 @@ neither probe supplies a value, `effective_n_ctx` remains `Unknown` while
 `configured_n_ctx` remains separately visible.
 
 An explicit client `max_tokens` or `max_completion_tokens` is preserved.
-When neither is present, the selected profile may supply a default; Ornith is
-configured for 16,384. A `finish_reason=length` remains intact and the
-dashboard warns that the answer may be incomplete. The OBLITERATED profile
-keeps reasoning disabled. Current profiles declare `supports_vision: false`
-because no mmproj is loaded.
+When neither is present, the selected profile may supply a default (`local` is
+configured for 16,384 in the example). Profiles also clamp unsupported
+`reasoning_effort` values using explicit `supported_reasoning_efforts` or
+automatic Jinja template / `--reasoning off` inspection (emitting
+`X-A0-Router-Reasoning-Effort-Clamped`), and any unconfigured upstream Jinja
+`reasoning_effort` rejection is returned as `400 unsupported_reasoning_effort`
+rather than a generic `500`. Avoid `--repeat-penalty > 1.05` on tool-enabled
+profiles so JSON tool calls remain intact. A `finish_reason=length` remains
+intact and the dashboard warns that the answer may be incomplete. Current
+profiles declare `supports_vision: false` because no mmproj is loaded.
 
 Unload any other GPU-resident copy of the same weights (for example a local
 Ollama load) before starting the subprocess slot, or VRAM fit will fail.
