@@ -264,6 +264,7 @@ def test_hermes_canary_is_isolated_tool_free_and_sanitized(monkeypatch):
         assert "http://127.0.0.1:9000" not in config
         assert kwargs["shell"] is False
         assert args[args.index("--provider") + 1] == "custom"
+        assert "--ignore-user-config" not in args  # it would drop the canary config.yaml
         return subprocess.CompletedProcess(
             args, 0, "Hermes banner\nIMPERIUM_CANARY_OK\n", "private stderr"
         )

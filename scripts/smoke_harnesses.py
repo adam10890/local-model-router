@@ -215,11 +215,12 @@ def _run_hermes_canary(
                     "local",
                     "--provider",
                     # The manifest's primary path (model.provider: custom); the named
-                    # `imperium` entry is optional and current Hermes workers reject it.
+                    # `imperium` entry is optional and unreachable when config is ignored.
                     "custom",
                     "-t",
                     _HERMES_CANARY_TOOLSET,
-                    "--ignore-user-config",
+                    # No --ignore-user-config: it freezes code defaults and drops the
+                    # canary's own config.yaml. HERMES_HOME is a temp dir, so it is isolated.
                     "--ignore-rules",
                     "--in",
                     str(workspace),
