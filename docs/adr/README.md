@@ -26,3 +26,5 @@
 | 0020 | [Isolate and schedule removal of legacy orchestrator API](0020-isolate-and-schedule-removal-of-legacy-orchestrator-api.md) | Proposed | 2026-11-23 |
 | 0021 | [Opt-in bounded request wait during Hermes GPU swap](0021-opt-in-bounded-request-wait-during-hermes-gpu-swap.md) | Proposed | 2026-11-23 |
 | 0022 | [Accept Studio workload events on the local fleet route](0022-accept-studio-workload-events-on-the-local-fleet-route.md) | Proposed | 2026-11-29 |
+| 0023 | [Publish loaded Hermes profile settings on model list](0023-publish-loaded-hermes-profile-settings-on-model-list.md) | Proposed Amends [0015](0015-hermes-gpu-session-swap.md) | 2026-12-05 |
+| 0024 | [Deterministic harness triggers for GPU and CPU standby](0024-deterministic-harness-triggers-for-gpu-and-cpu-standby.md) | Proposed Amends [0015](0015-hermes-gpu-session-swap.md) | 2026-12-07 |

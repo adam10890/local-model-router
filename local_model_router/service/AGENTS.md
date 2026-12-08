@@ -29,6 +29,8 @@ point: `__main__.py` (`python -m local_model_router`).
   upstream streaming responses without storing content or prompts.
 - `hermes_model_watcher.py` manages single-GPU slot swaps and opt-in bounded
   swap waiting (`IMPERIUM_SWAP_WAIT_SECONDS`).
+- `harness_triggers.py` owns the in-memory `HarnessTriggerController` and
+  `conf/triggers.yaml` policy (`GET /fleet/triggers`, `POST /fleet/triggers/event`).
 - `routing_intent.py` owns the Agent Client Contract schema and policy.
 - `observer.py` owns read-only fleet views; it never mutates state.
 - `fleet_manager.py` owns agent identity, bounded admission, SQLite state.
@@ -80,10 +82,12 @@ point: `__main__.py` (`python -m local_model_router`).
   targets return `503 harness_model_unavailable` without cross-model failover.
   Upstream capability gaps (for example missing mmproj / unsupported image
   input) return `upstream_capability_missing` with a sanitized upstream
-  message. `GET .../models` marks the connection `connected` and publishes
-  effective capabilities of the pinned target; a successful chat marks
-  `verified`. Hermes setup manifests always emit explicit
-  `supports_vision: true|false`.
+  message. Upstream Jinja template parameter rejections (such as unsupported
+  `reasoning_effort`) return `400 invalid_request_error` rather than `500`.
+  `GET .../models` marks the connection `connected` and publishes effective
+  capabilities of the pinned target; a successful chat marks `verified`.
+  Hermes setup manifests always emit explicit `supports_vision: true|false`
+  and generic role flags (`local`, `uncensored`) with `discover_models: true`.
 - `POST /harnesses` requires both bearer auth and
   `A0_LMM_ROUTER_ENABLE_CONFIG_WRITES=1`; writes are atomic and backed up.
 - `model=auto` is capability-aware: tools, vision payloads, JSON mode,
@@ -169,16 +173,28 @@ point: `__main__.py` (`python -m local_model_router`).
 - `GET /v1/models` lists aliases first; live slot models merge into matching
   alias entries as `meta.live` instead of duplicating ids. Capability/context
   metadata is additive and must remain safe for OpenAI-compatible clients to
-  ignore.
+  ignore. Hermes ids `ornith`, `uncensored`, and `local` publish the profile's
+  tools, vision, and json flags plus reasoning support/default and the
+  compaction threshold (ratio and tokens) under the existing `capabilities`
+  and `meta` objects. `local` follows the loaded profile when one is loaded,
+  and otherwise stays the `ornith` profile. Those values are read from the
+  watcher snapshot on each request, so a swap updates them. Session selection
+  still maps the name `local` to the `ornith` profile.
 - Prompt cache is opt-in via `A0_LMM_ROUTER_PROMPT_CACHE=1`, in-memory only,
   and limited to deterministic non-streaming requests. Cache status is exposed
   in response headers and telemetry, but prompt bodies are not stored.
-- Lifecycle is opt-in: `/fleet/start`, `/fleet/stop`, and
-  `/fleet/slots/{id}/start|stop` return 403 `fleet_control_disabled` unless
+- Lifecycle is opt-in: `/fleet/start`, `/fleet/stop`, `/fleet/mode` (`POST`),
+  and `/fleet/slots/{id}/start|stop` return 403 `fleet_control_disabled` unless
   `A0_LMM_ROUTER_ENABLE_FLEET_CONTROL=1` is set at startup. With the flag on,
   what "start" does follows `global.backend` in the fleet config (`docker` /
   `subprocess` / `remote`). The docker backend needs the `[docker]` extra.
   These endpoints always honor the bearer API key like everything else.
+  `/fleet/mode` (`balanced` / `a0_uncensored_strong`) and `/fleet/triggers`
+  keep `utility_cpu` warm on the CPU in parallel for Hermes standby while
+  pinning Agent Zero connections (`chat`, `utility`, `uncensored_strong`) to
+  the hot-swapped GPU slot (`slot_chat`). Agent Zero inference automatically
+  shifts `hermes/default` to `utility_cpu` (with in-flight request counting and
+  bounded idle-TTL restore) without persisting transient pins to disk.
 - Default posture stays: no Docker socket, no container lifecycle.
   No prompt logging ever.
 - Public binds without auth must keep refusing to start.
@@ -189,6 +205,10 @@ point: `__main__.py` (`python -m local_model_router`).
   disabled by default). It filters lanes and returns a heuristic route. It
   does not call Jev, does not execute, and does not spawn a swarm terminal.
   The response must not include prompt bodies.
+- `GET /fleet/calculator` and `POST /fleet/calculator` solve closed-form
+  memory, throughput, wall-clock latency, and multi-slot terminal allocation
+  equations against live or static GPU/RAM budgets without mutating fleet state
+  or exposing filesystem paths.
 
 ## Work Guidance
 

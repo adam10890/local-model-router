@@ -1,8 +1,9 @@
 # Copy to conf/hermes_gpu_profiles.yaml and replace the local paths.
-# This file is the model-specific source of truth for the managed slot below.
+# Use generic role keys (`local`, `uncensored`) rather than model-brand names;
+# Imperium discovers the active GGUF identity dynamically from the live slot.
 # No profile declares mmproj, so vision is deliberately unavailable.
 slot_id: slot_chat
-default_profile: ornith
+default_profile: local
 poll_seconds: 3
 active_window_seconds: 900
 session_limit: 32
@@ -11,12 +12,12 @@ max_start_attempts: 3
 retry_backoff_seconds: [15, 60]
 
 profiles:
-  ornith:
-    model_id: ornith
-    model_path: C:\path\to\Ornith-1.5-35B-Q4_K_M.gguf
-    chat_template_path: C:\path\to\ornith-chat-template.jinja
+  local:
+    model_path: C:\path\to\primary-aligned-chat.gguf
+    chat_template_path: C:\path\to\primary-chat-template.jinja
     context_size: 131072
     default_max_tokens: 16384
+    supported_reasoning_efforts: [low, medium, xhigh]
     gpu_layers: -1
     batch_size: 2048
     threads: 8
@@ -30,6 +31,16 @@ profiles:
     supports_tools: true
     supports_vision: false
     supports_json_mode: true
+    compaction_threshold_ratio: 0.70
+    reasoning_default: medium
+    # Optional. Omitted levels use the built-in map: chat_template_kwargs
+    # enable_thinking, with thinking_budget 1024 / 8192 / 32768 for
+    # low / medium / high. off disables thinking.
+    # reasoning_efforts:
+    #   high:
+    #     chat_template_kwargs:
+    #       enable_thinking: true
+    #       thinking_budget: 32768
     # Experimental first attempt only. If startup fails, the watcher retries
     # this same GGUF without speculative flags; this is not a support claim.
     extra_args:
@@ -59,11 +70,11 @@ profiles:
       - --top-k
       - "20"
 
-  qwen38_27b:
-    model_id: qwen38_27b
-    model_path: C:\path\to\Qwen3.8-27B-OBLITERATED-Q4_K_M.gguf
-    chat_template_path: C:\path\to\qwen38-chat-template.jinja
+  uncensored:
+    model_path: C:\path\to\uncensored-chat.gguf
+    chat_template_path: C:\path\to\uncensored-chat-template.jinja
     context_size: 131072
+    supported_reasoning_efforts: [none]
     gpu_layers: -1
     batch_size: 2048
     threads: 8
@@ -77,8 +88,12 @@ profiles:
     supports_tools: true
     supports_vision: false
     supports_json_mode: true
+    compaction_threshold_ratio: 0.70
+    reasoning_default: off
     # Experimental first attempt only; the next bounded attempt removes these
     # speculative flags before starting the same GGUF again.
+    # Avoid --repeat-penalty > 1.05 when supports_tools is true: high repeat
+    # penalties corrupt JSON tool-call keys and string quotes.
     extra_args:
       - --cache-type-k
       - q8_0
@@ -101,7 +116,5 @@ profiles:
       - "2"
       - --reasoning
       - "off"
-      - --repeat-penalty
-      - "1.15"
       - --temp
       - "0.2"

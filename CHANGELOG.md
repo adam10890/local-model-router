@@ -6,14 +6,32 @@ All notable changes to this project are documented here.
 
 ### Added
 
+- Hermes GPU profiles carry optional `reasoning_default` (`off` / `low` /
+  `medium` / `high`, default `off`) and `reasoning_efforts`. The built-in map
+  sends llama.cpp `chat_template_kwargs.enable_thinking` plus a thinking
+  budget of 1024 / 8192 / 32768. `compaction_threshold_ratio` defaults to
+  `0.70`. Older profile files still load. `GET /v1/models` reports the
+  profile's tools, vision, JSON, reasoning support and default, measured
+  context, and compaction threshold in tokens on `ornith`, `uncensored`, and
+  `local`. `local` follows the loaded profile and refreshes on every swap.
+  The fields stay under `capabilities` and `meta`. Package version `0.19.0`.
+  Chat requests do not apply the effort map yet.
+- Host `scribe` harness (`/harnesses/scribe/v1`) pinned to the dedicated `scribe`
+  slot for Hermes, Pi, and delegated CLI workers; it shares the `local:scribe`
+  lane with Docker's `a0_scribe` (`docs/scribe-integration.md`).
+- `integrations/hermes/delegated-worker/` skill: privacy-gated background CLI
+  workers (Pi local by default; Claude/Codex only after the disclosure gate, with
+  secrets, personal, operator-data, and security-surface findings never
+  overridable), tracked in the maakav task tracker and Pen & Paper.
 - OpenCode harness profile: `conf/harnesses.yaml` gains `opencode`, routed at
   `/harnesses/opencode/v1`, and its setup manifest emits an OpenCode V2
   `opencode.jsonc` provider (`imperium/local`, key from `{env:ROUTER_API_KEY}`)
   with a V1 snippet for 1.x pins. Lets OpenCode and runtimes that drive it
-  (e.g. Harness2) run on the local fleet.
+  (e.g. Harness2) run on the local fleet. Package version `0.20.0`.
 
 ### Changed
 
+- The committed `pi` harness now pins `slot_chat` instead of `utility_cpu`.
 - Managed Windows `llama.cpp` runtime pin updated to `b12359`, the rolling binary
   build corresponding to upstream `llama.cpp` `v1.0.0` (CUDA 12.4 assets, driver
   floor `551.61` preserved):

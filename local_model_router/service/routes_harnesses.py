@@ -219,11 +219,19 @@ async def harness_models(ctx: RouterContext, request: Request) -> JSONResponse:
         connection.model, ctx.observer.get_slots(), ctx.upstreams
     )
     gpu_status = ctx.hermes_watcher.snapshot() if ctx.hermes_watcher is not None else {}
+    slots = ctx.observer.get_slots()
+    slot_ids = {str(slot.get("id") or "") for slot in slots}
     model_ids = ["local"]
     if ctx.gpu_cfg is not None:
-        for extra in ("ornith", "uncensored"):
-            if extra not in model_ids:
-                model_ids.append(extra)
+        if ctx.gpu_cfg.profile_for_model("uncensored") is not None:
+            model_ids.append("uncensored")
+        for live_id in (
+            connection.model,
+            *(str(slot.get("model_id") or "") for slot in slots if slot.get("enabled")),
+        ):
+            cleaned = str(live_id or "").strip()
+            if cleaned and cleaned not in slot_ids and cleaned not in model_ids:
+                model_ids.append(cleaned)
     return JSONResponse({
         "object": "list",
         "data": [
@@ -266,6 +274,11 @@ async def harness_chat(ctx: RouterContext, request: Request) -> Response:
         "harness_id": profile.harness_id,
         "connection": connection.name,
         "model": connection.model,
+        **(
+            {"uncensored_tool_allowlist": connection.uncensored_tool_allowlist}
+            if connection.uncensored_tool_allowlist is not None
+            else {}
+        ),
     }
     mark_harness_activity(ctx, profile, connection, "seen")
     response = await handle_chat_completions(ctx, request)

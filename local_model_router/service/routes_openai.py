@@ -38,6 +38,7 @@ from .context import (
     _intent_from_chat_body,
     _openai_error,
     _record_upstream_usage,
+    _response_has_tool_calls,
     _response_was_truncated,
     _slot_id_for_model,
     _stream_upstream_response,
@@ -46,10 +47,20 @@ from .context import (
     resolve_app_hook,
 )
 from .fleet_manager import FleetQueue, QueueFull, identity_from_headers
-from .hermes_model_watcher import public_hermes_model_ids
+from .hermes_model_watcher import (
+    describe_hermes_profile,
+    hermes_profile_for_listing,
+    public_hermes_model_ids,
+)
 from .models_listing import list_models
 from .prompt_cache import cache_key as prompt_cache_key, is_cacheable as prompt_is_cacheable
 from .sse_usage import SseUsageExtractor, UsageOnlyEventFilter, request_stream_usage
+
+_CLIENT_INPUT_ERROR_CODES = frozenset({
+    "upstream_capability_missing",
+    "unsupported_reasoning_effort",
+    "invalid_template_input",
+})
 
 
 def _evaluate_upstream_disclosure(ctx: RouterContext, upstream: UpstreamConfig, body: Dict[str, Any]):
@@ -184,12 +195,13 @@ async def forward_to_upstream(
                 if finalize is not None:
                     await finalize("failed", error_code=code)
                 return _openai_error(
-                    message if code == "upstream_capability_missing" else (
+                    message if code in _CLIENT_INPUT_ERROR_CODES else (
                         f"upstream {upstream.name} stream request failed"
                     ),
                     code,
                     http_status,
-                    error_type="server_error",
+                    error_type="invalid_request_error" if 400 <= http_status < 500 else "server_error",
+                    param="reasoning_effort" if code == "unsupported_reasoning_effort" else None,
                     extra={
                         "upstream_status": resp.status,
                         "upstream_message": _upstream_error_text(upstream_json),
@@ -300,13 +312,15 @@ async def forward_to_upstream(
                     )
                     if finalize is not None:
                         await finalize("failed", error_code=code)
+                    resolved_status = http_status if code != "harness_model_unavailable" else 503
                     return _openai_error(
-                        message if code == "upstream_capability_missing" else (
+                        message if code in _CLIENT_INPUT_ERROR_CODES else (
                             f"pinned model '{pinned_harness['pinned_model']}' request failed"
                         ),
                         code,
-                        http_status if code != "harness_model_unavailable" else 503,
-                        error_type="server_error",
+                        resolved_status,
+                        error_type="invalid_request_error" if 400 <= resolved_status < 500 else "server_error",
+                        param="reasoning_effort" if code == "unsupported_reasoning_effort" else None,
                         extra={
                             "upstream_status": resp.status,
                             "upstream_message": _upstream_error_text(upstream_json),
@@ -448,14 +462,17 @@ async def v1_models(ctx: RouterContext, request: Request) -> JSONResponse:
             })
     if ctx.gpu_cfg is not None:
         gpu_status = ctx.hermes_watcher.snapshot() if ctx.hermes_watcher is not None else {}
-        for model_id in public_hermes_model_ids():
-            profile_id = ctx.gpu_cfg.profile_for_model(model_id)
+        loaded = gpu_status.get("loaded")
+        for model_id in dict.fromkeys((*public_hermes_model_ids(), *ctx.gpu_cfg.profiles)):
+            profile_id = hermes_profile_for_listing(ctx.gpu_cfg, model_id, loaded)
             profile_cfg = ctx.gpu_cfg.profiles.get(profile_id or "") or {}
-            configured_n_ctx = profile_cfg.get("context_size")
-            effective_n_ctx = (
-                gpu_status.get("effective_n_ctx")
-                if profile_id and gpu_status.get("loaded") == profile_id
-                else None
+            live = bool(profile_id) and loaded == profile_id
+            facts = describe_hermes_profile(
+                profile_cfg,
+                profile_id=profile_id,
+                effective_n_ctx=gpu_status.get("effective_n_ctx"),
+                context_source=gpu_status.get("context_source"),
+                live=live,
             )
             existing = next((row for row in listing["data"] if row.get("id") == model_id), None)
             entry = existing or {
@@ -465,21 +482,11 @@ async def v1_models(ctx: RouterContext, request: Request) -> JSONResponse:
                 "owned_by": "local-model-router",
                 "meta": {"kind": "alias", "maps_to_role": "chat"},
             }
-            entry["capabilities"] = {
-                "tools": bool(profile_cfg.get("supports_tools")),
-                "vision": False,
-                "json_mode": bool(profile_cfg.get("supports_json_mode")),
-            }
-            entry["context_size"] = effective_n_ctx
-            entry.setdefault("meta", {}).update({
-                "hermes_gpu": True,
-                "hermes_profile": profile_id,
-                "configured_n_ctx": configured_n_ctx,
-                "effective_n_ctx": effective_n_ctx,
-                "context_source": gpu_status.get("context_source") if effective_n_ctx else None,
-                "supports_vision": False,
-                "vision_note": "No mmproj is loaded in this profile",
-            })
+            capabilities = dict(entry.get("capabilities") or {})
+            capabilities.update(facts["capabilities"])
+            entry["capabilities"] = capabilities
+            entry["context_size"] = facts["context_size"]
+            entry.setdefault("meta", {}).update(facts["meta"])
             if existing is None:
                 existing_ids.add(model_id)
                 listing["data"].append(entry)
@@ -819,6 +826,15 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
 
     dedicated = getattr(request.state, "harness_connection", None)
     hermes_request = bool(dedicated and dedicated.get("harness_id") == "hermes")
+    if hermes_request:
+        await ctx.triggers.evaluate_idle(ctx)
+        try:
+            refreshed = ctx.harness_profiles.resolve("hermes", dedicated["connection"])
+            if refreshed.model != dedicated.get("model"):
+                dedicated = {**dedicated, "model": refreshed.model}
+                request.state.harness_connection = dedicated
+        except (HarnessConfigError, KeyError):
+            pass
     pinned_slot_id: Optional[str] = None
     try:
         agent = identity_from_headers(request.headers, body)
@@ -899,9 +915,45 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
         }
         if swap_wait_state["resolved"] and swap_wait_state["ms"] > 0:
             headers["x-a0-router-swap-wait-ms"] = str(swap_wait_state["ms"])
+        holds = ctx.triggers.active_holds(ctx)
+        if holds:
+            headers["x-a0-router-trigger-holds"] = ",".join(holds)
         if extra:
             headers.update(extra)
         return headers
+
+    a0_trigger_tracked = False
+    if str(app_id or "").strip().lower() == "agent_zero":
+        await ctx.triggers.on_agent_zero_request_start(ctx)
+        a0_trigger_tracked = True
+        if dedicated and dedicated.get("harness_id") == "agent_zero":
+            try:
+                refreshed_a0 = ctx.harness_profiles.resolve("agent_zero", dedicated["connection"])
+                if refreshed_a0.model != effective_model:
+                    effective_model = refreshed_a0.model
+                    dedicated = {**dedicated, "model": effective_model}
+                    request.state.harness_connection = dedicated
+                    body["model"] = effective_model
+                    slots = ctx.observer.get_slots()
+                    pinned_slot_id = _slot_id_for_model(slots, effective_model)
+                    if pinned_slot_id:
+                        slot = next(row for row in slots if row.get("id") == pinned_slot_id)
+                        body["routing"] = {
+                            **{
+                                key: value for key, value in _dict_or_empty(body.get("routing")).items()
+                                if key in {"local_only", "privacy_mode"}
+                            },
+                            "preferred_slot": pinned_slot_id,
+                            "role": str(slot.get("role") or "chat"),
+                        }
+                    intent = _intent_from_chat_body(
+                        body,
+                        agent=agent,
+                        app_id=app_id,
+                        requested_model=requested_model,
+                    )
+            except (HarnessConfigError, KeyError):
+                pass
 
     async def finish(
         status: str,
@@ -948,6 +1000,8 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                 type(exc).__name__,
             )
         finally:
+            if a0_trigger_tracked:
+                ctx.triggers.on_agent_zero_request_end()
             if tracked_slot_id is not None and ctx.shared_manager is not None:
                 ctx.shared_manager.finish_slot_request(tracked_slot_id)
                 tracked_slot_id = None
@@ -1078,12 +1132,6 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
         )
 
     if hermes_request and ctx.hermes_watcher is not None:
-        retry_response = await refresh_hermes_ingress()
-        if retry_response is not None:
-            return retry_response
-
-        # A verified load updates only the in-memory Hermes connection. Re-read
-        # it here so a request arriving after /model uses the current identity.
         try:
             current_connection = ctx.harness_profiles.resolve(
                 dedicated["harness_id"], dedicated["connection"]
@@ -1113,6 +1161,45 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                 app_id=app_id,
                 requested_model=requested_model,
             )
+
+        targets_gpu_slot = (
+            pinned_slot_id is None
+            or (ctx.gpu_cfg is not None and pinned_slot_id == ctx.gpu_cfg.slot_id)
+        )
+        bypass_gpu_ingress = not targets_gpu_slot
+        if not bypass_gpu_ingress:
+            retry_response = await refresh_hermes_ingress()
+            if retry_response is not None:
+                return retry_response
+            try:
+                post_refresh = ctx.harness_profiles.resolve(
+                    dedicated["harness_id"], dedicated["connection"]
+                )
+            except (HarnessConfigError, KeyError):
+                post_refresh = None
+            if post_refresh is not None and post_refresh.model != effective_model:
+                effective_model = post_refresh.model
+                dedicated = {**dedicated, "model": effective_model}
+                request.state.harness_connection = dedicated
+                body["model"] = effective_model
+                slots = ctx.observer.get_slots()
+                pinned_slot_id = _slot_id_for_model(slots, effective_model)
+                if pinned_slot_id:
+                    slot = next(row for row in slots if row.get("id") == pinned_slot_id)
+                    body["routing"] = {
+                        **{
+                            key: value for key, value in _dict_or_empty(body.get("routing")).items()
+                            if key in {"local_only", "privacy_mode"}
+                        },
+                        "preferred_slot": pinned_slot_id,
+                        "role": str(slot.get("role") or "chat"),
+                    }
+                intent = _intent_from_chat_body(
+                    body,
+                    agent=agent,
+                    app_id=app_id,
+                    requested_model=requested_model,
+                )
 
     slots = ctx.observer.get_slots()
     upstream_match = match_upstream_model(effective_model, ctx.upstreams)
@@ -1441,9 +1528,37 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
         url = decision.selected_url.rstrip("/") + "/chat/completions"
         wants_stream = body.get("stream") is True
         forward_model = _forward_model_for(body, intent.task_type, decision.selected_model)
+        active_gpu_hint = (
+            (ctx.hermes_watcher.loaded if ctx.hermes_watcher is not None and ctx.hermes_watcher.loaded else None)
+            or decision.selected_model
+            or forward_model
+        )
         default_max_tokens = (
-            ctx.gpu_cfg.default_max_tokens(forward_model or decision.selected_model)
+            ctx.gpu_cfg.default_max_tokens(active_gpu_hint)
             if ctx.gpu_cfg is not None and decision.selected_slot_id == ctx.gpu_cfg.slot_id
+            else None
+        )
+        raw_effort = body.get("reasoning_effort")
+        clamped_effort = (
+            ctx.gpu_cfg.clamp_reasoning_effort(active_gpu_hint, raw_effort)
+            if ctx.gpu_cfg is not None and decision.selected_slot_id == ctx.gpu_cfg.slot_id
+            else None
+        )
+        selected_trust_tier = (
+            ctx.gpu_cfg.trust_tier(active_gpu_hint)
+            if ctx.gpu_cfg is not None and decision.selected_slot_id == ctx.gpu_cfg.slot_id
+            else None
+        ) or next(
+            (
+                str(slot.get("trust_tier") or "").strip() or None
+                for slot in slots
+                if slot.get("id") == decision.selected_slot_id
+            ),
+            None,
+        )
+        allowed_tools = (
+            dedicated.get("uncensored_tool_allowlist")
+            if dedicated and selected_trust_tier == "local_uncensored"
             else None
         )
         payload = _forward_payload(
@@ -1451,6 +1566,8 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
             forward_model,
             stream=wants_stream,
             default_max_tokens=default_max_tokens,
+            clamped_reasoning_effort=clamped_effort,
+            allowed_tools=allowed_tools,
         )
         hide_usage = request_stream_usage(payload)
         selected_context = resolve_app_hook("_context_for_slot", _context_for_slot)(
@@ -1475,6 +1592,10 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
             }
             if decision.selected_model:
                 headers["x-a0-router-model"] = decision.selected_model
+            if selected_trust_tier:
+                headers["x-a0-router-trust-tier"] = selected_trust_tier
+            if clamped_effort is not None and isinstance(raw_effort, str):
+                headers["x-a0-router-reasoning-effort-clamped"] = f"{raw_effort.strip().lower()}->{clamped_effort}"
             headers.update(context_extra_headers)
             if extra:
                 headers.update(extra)
@@ -1492,6 +1613,8 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                 cached_headers = router_response_headers(cache_status)
                 if _response_was_truncated(cached):
                     cached_headers["x-a0-router-output-truncated"] = "true"
+                if selected_trust_tier == "local_uncensored" and _response_has_tool_calls(cached):
+                    cached_headers["x-a0-router-uncensored-tool-call"] = "true"
                 await finish(
                     "completed",
                     slot_id=decision.selected_slot_id,
@@ -1581,7 +1704,7 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                     decision=decision,
                     cache_status="BYPASS",
                 )
-                if code != "upstream_capability_missing":
+                if code not in _CLIENT_INPUT_ERROR_CODES:
                     message = "upstream llama.cpp stream request failed"
                     if isinstance(upstream_json, dict):
                         upstream_error = upstream_json.get("error")
@@ -1593,7 +1716,8 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                     message,
                     code,
                     http_status,
-                    error_type="server_error",
+                    error_type="invalid_request_error" if 400 <= http_status < 500 else "server_error",
+                    param="reasoning_effort" if code == "unsupported_reasoning_effort" else None,
                     extra={
                         "upstream_status": resp.status,
                         "upstream_message": _upstream_error_text(upstream_json),
@@ -1708,7 +1832,7 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                     code, http_status, message = _classify_upstream_failure(
                         resp.status, upstream_json, pinned_harness=bool(dedicated)
                     )
-                    if code != "upstream_capability_missing":
+                    if code not in _CLIENT_INPUT_ERROR_CODES:
                         message = "upstream llama.cpp request failed"
                         if isinstance(upstream_json, dict):
                             upstream_error = upstream_json.get("error")
@@ -1731,7 +1855,8 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                         message,
                         code,
                         http_status,
-                        error_type="server_error",
+                        error_type="invalid_request_error" if 400 <= http_status < 500 else "server_error",
+                        param="reasoning_effort" if code == "unsupported_reasoning_effort" else None,
                         extra={
                             "upstream_status": resp.status,
                             "upstream_message": _upstream_error_text(upstream_json),
@@ -1782,6 +1907,8 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
 
                 if _response_was_truncated(upstream_json):
                     headers["x-a0-router-output-truncated"] = "true"
+                if selected_trust_tier == "local_uncensored" and _response_has_tool_calls(upstream_json):
+                    headers["x-a0-router-uncensored-tool-call"] = "true"
                 await finish(
                     "completed",
                     slot_id=decision.selected_slot_id,

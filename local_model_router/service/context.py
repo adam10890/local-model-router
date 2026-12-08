@@ -31,7 +31,9 @@ from local_model_router.routing.catalog import (
 from local_model_router.setup import SetupError
 from local_model_router.upstreams.registry import UpstreamConfig, match_upstream_model
 from .fleet_manager import AgentIdentity, context_windows_from_slots, vram_unknown_summary
+from .harness_triggers import HarnessTriggerController, TriggerPolicy
 from .http_client import SharedHttpClient
+from .hermes_model_watcher import profile_bool
 from .models_listing import FetchFn, _default_fetch as _models_default_fetch
 from .routing_intent import RoutingIntentRequest
 from .swarm_gate import CapacitySnapshot
@@ -162,6 +164,26 @@ def _response_was_truncated(body: Any) -> bool:
     )
 
 
+def _response_has_tool_calls(body: Any) -> bool:
+    return bool(
+        isinstance(body, dict)
+        and any(
+            isinstance(choice, dict)
+            and (
+                choice.get("finish_reason") == "tool_calls"
+                or bool(
+                    (
+                        choice.get("message")
+                        if isinstance(choice.get("message"), dict)
+                        else {}
+                    ).get("tool_calls")
+                )
+            )
+            for choice in body.get("choices", [])
+        )
+    )
+
+
 def _classify_upstream_failure(
     status: int,
     body: Any,
@@ -171,7 +193,8 @@ def _classify_upstream_failure(
     """Map upstream HTTP failures to stable router codes.
 
     Connection/timeout paths stay outside this helper. Capability gaps
-    (missing mmproj / image input) must not look like an unloaded model.
+    (missing mmproj / image input) and Jinja parameter rejections must
+    not look like an unloaded model or a 500 server crash.
     """
     del pinned_harness
     message = _upstream_error_text(body) or "upstream request failed"
@@ -182,6 +205,20 @@ def _classify_upstream_failure(
     ):
         http_status = status if 400 <= status < 500 else 400
         return "upstream_capability_missing", http_status, message
+    if "jinja exception" in lowered and "reasoning effort" in lowered:
+        return "unsupported_reasoning_effort", 400, message
+    if "jinja exception" in lowered and any(
+        token in lowered
+        for token in (
+            "system message must be at the beginning",
+            "no user query found",
+            "no messages provided",
+            "unexpected message role",
+            "unexpected item type",
+            "unexpected content type",
+        )
+    ):
+        return "invalid_template_input", 400, message
     return "upstream_error", status if status >= 400 else 502, message
 
 
@@ -470,6 +507,8 @@ def _forward_payload(
     *,
     stream: bool,
     default_max_tokens: Optional[int] = None,
+    clamped_reasoning_effort: Optional[str] = None,
+    allowed_tools: Optional[tuple[str, ...]] = None,
 ) -> Dict[str, Any]:
     payload = {k: v for k, v in body.items() if k not in _ROUTING_ONLY_KEYS}
     payload["stream"] = stream
@@ -482,6 +521,21 @@ def _forward_payload(
         payload.pop("max_tokens", None)
         payload.pop("max_completion_tokens", None)
         payload["max_tokens"] = int(default_max_tokens)
+    if clamped_reasoning_effort is not None and "reasoning_effort" in payload:
+        payload["reasoning_effort"] = clamped_reasoning_effort
+    if allowed_tools is not None and isinstance(payload.get("tools"), list):
+        allow = set(allowed_tools)
+        filtered = [
+            item
+            for item in payload["tools"]
+            if isinstance(item, dict)
+            and str((item.get("function") or {}).get("name") or "").strip() in allow
+        ]
+        if filtered:
+            payload["tools"] = filtered
+        else:
+            payload.pop("tools", None)
+            payload.pop("tool_choice", None)
     return payload
 
 
@@ -491,6 +545,7 @@ def _slot_id_for_model(slots: list[Dict[str, Any]], model: str) -> Optional[str]
             str(slot.get("id") or ""),
             str(slot.get("model_id") or ""),
             str(slot.get("router_default_model") or ""),
+            str(slot.get("hermes_gpu_profile") or ""),
         }:
             return str(slot.get("id") or "") or None
     return None
@@ -679,6 +734,19 @@ class RouterContext:
     workload_signal_source: Any = None
     workload_stats: Any = None
     studio_events: Any = None
+    fleet_mode: Dict[str, Any] = field(
+        default_factory=lambda: {
+            "active": "balanced",
+            "target": "balanced",
+            "transitioning": False,
+            "error": None,
+            "updated_at": None,
+        }
+    )
+    mode_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    triggers: HarnessTriggerController = field(
+        default_factory=lambda: HarnessTriggerController(TriggerPolicy())
+    )
 
     def bind(
         self,
@@ -700,10 +768,27 @@ class RouterContext:
             return {}
 
     def pin_hermes_gpu(self, model: str) -> None:
+        if self.fleet_mode.get("active") == "a0_uncensored_strong" or self.triggers.has_cpu_hold(self):
+            return
         try:
             self.harness_profiles = self.harness_profiles.with_connection_model("hermes", "default", model)
         except HarnessConfigError as exc:
             SERVICE_LOGGER.warning("Hermes GPU pin failed (%s)", type(exc).__name__)
+
+    def pin_harness_memory(self, harness_id: str, connection_name: str, model: str) -> bool:
+        try:
+            self.harness_profiles = self.harness_profiles.with_connection_model(
+                harness_id, connection_name, model
+            )
+            return True
+        except (HarnessConfigError, KeyError) as exc:
+            SERVICE_LOGGER.warning(
+                "In-memory harness pin failed (%s/%s): %s",
+                harness_id,
+                connection_name,
+                type(exc).__name__,
+            )
+            return False
 
     def publish_hermes_gpu(self, profile: str, model: str, effective_n_ctx: Optional[int]) -> None:
         profile_cfg = (self.gpu_cfg.profiles.get(profile) or {}) if self.gpu_cfg is not None else {}
@@ -713,9 +798,9 @@ class RouterContext:
             effective_n_ctx=effective_n_ctx,
             configured_n_ctx=profile_cfg.get("context_size"),
             context_source=self.hermes_watcher.context_source if self.hermes_watcher is not None else None,
-            supports_tools=profile_cfg.get("supports_tools"),
-            supports_vision=False,
-            supports_json_mode=profile_cfg.get("supports_json_mode"),
+            supports_tools=profile_bool(profile_cfg, "supports_tools"),
+            supports_vision=profile_bool(profile_cfg, "supports_vision"),
+            supports_json_mode=profile_bool(profile_cfg, "supports_json_mode"),
             trust_tier=profile_cfg.get("trust_tier"),
         )
 

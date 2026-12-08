@@ -354,7 +354,9 @@ class SubprocessBackend(InferenceBackend):
         if path is None or not path.is_file() or name in self._processes:
             return False
         try:
-            state = json.loads(path.read_text(encoding="utf-8"))
+            raw_state = json.loads(path.read_text(encoding="utf-8"))
+            slots_map = raw_state.get("slots") if isinstance(raw_state, dict) and isinstance(raw_state.get("slots"), dict) else {}
+            state = slots_map.get(name) if isinstance(slots_map.get(name), dict) else raw_state
             pid = int(state.get("pid") or 0)
             port = int(config.get("port") or 8080)
             expected_created = float(state["process_created_at"])
@@ -486,7 +488,7 @@ class SubprocessBackend(InferenceBackend):
         path = self._process_state_path
         if path is None:
             return
-        payload = {
+        entry = {
             "schema_version": 2,
             "slot_id": name,
             "pid": pid,
@@ -499,6 +501,26 @@ class SubprocessBackend(InferenceBackend):
             "started_at": time.time(),
             "log": str(Path(str(self.global_config.get("log_dir") or "logs/llama_cpp")) / f"{name}.log"),
         }
+        slots_map: Dict[str, Any] = {}
+        if path.is_file():
+            try:
+                existing = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(existing, dict):
+                    if isinstance(existing.get("slots"), dict):
+                        slots_map = {
+                            str(k): dict(v)
+                            for k, v in existing["slots"].items()
+                            if isinstance(v, dict)
+                        }
+                    elif existing.get("slot_id") and existing.get("pid"):
+                        slots_map[str(existing["slot_id"])] = {
+                            k: v for k, v in existing.items() if k != "slots"
+                        }
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                slots_map = {}
+        slots_map[name] = entry
+        primary = dict(slots_map.get("slot_chat") or entry)
+        payload = {**primary, "slots": slots_map}
         temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -513,6 +535,26 @@ class SubprocessBackend(InferenceBackend):
             return
         try:
             state = json.loads(path.read_text(encoding="utf-8"))
+            slots_map = state.get("slots") if isinstance(state, dict) and isinstance(state.get("slots"), dict) else None
+            if slots_map is not None:
+                kept = {
+                    str(k): v
+                    for k, v in slots_map.items()
+                    if isinstance(v, dict) and int(v.get("pid") or 0) != pid
+                }
+                if not kept:
+                    path.unlink(missing_ok=True)
+                    return
+                if len(kept) != len(slots_map):
+                    primary = dict(kept.get("slot_chat") or next(iter(kept.values())))
+                    payload = {**primary, "slots": kept}
+                    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+                    try:
+                        temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+                        os.replace(temporary, path)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+                return
             if int(state.get("pid") or 0) == pid:
                 path.unlink(missing_ok=True)
         except (OSError, ValueError, TypeError, json.JSONDecodeError):

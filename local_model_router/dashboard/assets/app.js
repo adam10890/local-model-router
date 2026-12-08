@@ -226,10 +226,13 @@
     return key?t(key):(phase||t("unknown"));
   }
   function gpuProfileForModel(model) {
+    const metaProfile=state.modelsList.find(row=>row.id===model)?.meta?.hermes_profile;
+    if(metaProfile)return metaProfile;
     const id=String(model||"").toLowerCase();
-    if(id==="local"||id==="ornith")return "ornith";
-    if(id==="uncensored"||id==="qwen38_27b")return "qwen38_27b";
-    return state.modelsList.find(row=>row.id===model)?.meta?.hermes_profile||null;
+    const gpu=state.status?.hermes_gpu||{};
+    if(id==="local"||id==="ornith")return (gpu.loaded==="local"||gpu.desired==="local")?"local":"ornith";
+    if(id==="uncensored"||id==="qwen38_27b")return (gpu.loaded==="uncensored"||gpu.desired==="uncensored")?"uncensored":"qwen38_27b";
+    return null;
   }
   function hermesSelectionLabel(profile) { return profile==="qwen38_27b"?"uncensored":profile||t("unknown"); }
   function gpuActionActive(gpu=state.status?.hermes_gpu) { return !!gpu&&["draining","waiting_for_requests","stopping","loading","restoring","backoff","busy","starting","auto_restarting"].includes(gpu.phase); }

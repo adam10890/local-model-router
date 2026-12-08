@@ -1,13 +1,29 @@
 """Stable, translated readiness data for the Simple dashboard."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
+import re
 from typing import Any, Iterable
 
 from local_model_router.routing.aliases import ALIAS_TO_ROLE, AUTO
 
 _GENERIC_MODEL_IDS = frozenset({"", "local", AUTO, "default"}) | frozenset(ALIAS_TO_ROLE)
+_GENERIC_PROFILE_IDS = _GENERIC_MODEL_IDS | frozenset({
+    "uncensored",
+    "aligned",
+    "router",
+    "chat_primary",
+    "utility_cpu",
+    "scribe",
+    "slot_chat",
+    "slot_router",
+    "slot_chat_fixed",
+    "scribe_gpu",
+    "local_default",
+})
 _HEALTHY_VALUES = {"healthy", "ok", "ready", "running"}
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 
 def _text(en: str, he: str) -> dict[str, str]:
@@ -56,6 +72,75 @@ def _drifted_harnesses(harnesses: list[dict[str, Any]] | None) -> list[str]:
                 if label not in affected:
                     affected.append(label)
     return sorted(affected)
+
+
+def _iter_model_targets(
+    slots_health: list[dict[str, Any]] | None,
+    gpu_profiles: Mapping[str, Mapping[str, Any]] | None,
+) -> Iterable[tuple[str, Mapping[str, Any]]]:
+    for slot in slots_health or ():
+        if isinstance(slot, Mapping):
+            target = str(slot.get("id") or "").strip()
+            if target:
+                yield target, slot
+    for profile_id, profile in (gpu_profiles or {}).items():
+        if isinstance(profile, Mapping):
+            target = str(profile_id or "").strip()
+            if target:
+                yield target, profile
+
+
+def _extract_repeat_penalty(extra_args: Iterable[Any] | None) -> float | None:
+    args = [str(item).strip() for item in (extra_args or ())]
+    for idx, token in enumerate(args):
+        raw_val = ""
+        if token in {"--repeat-penalty", "--repeat_penalty"} and idx + 1 < len(args):
+            raw_val = args[idx + 1]
+        elif token.startswith(("--repeat-penalty=", "--repeat_penalty=")):
+            raw_val = token.split("=", 1)[1]
+        if raw_val:
+            try:
+                return float(raw_val)
+            except ValueError:
+                return None
+    return None
+
+
+def _profile_alias_drifts(
+    slots_health: list[dict[str, Any]] | None,
+    gpu_profiles: Mapping[str, Mapping[str, Any]] | None,
+) -> list[str]:
+    drifted: list[str] = []
+    for target_id, entry in _iter_model_targets(slots_health, gpu_profiles):
+        model_path = str(entry.get("model_path") or "").strip()
+        if not model_path.lower().endswith(".gguf"):
+            continue
+        declared_id = str(entry.get("model_id") or "").strip()
+        candidate = declared_id or target_id
+        if is_generic_model_id(candidate) or candidate.lower() in _GENERIC_PROFILE_IDS:
+            continue
+        cand_norm = _NON_ALNUM_RE.sub("", candidate.lower())
+        stem_norm = _NON_ALNUM_RE.sub("", display_model_stem(model_path).lower())
+        if len(cand_norm) < 3 or not stem_norm:
+            continue
+        if cand_norm not in stem_norm and stem_norm not in cand_norm:
+            if target_id not in drifted:
+                drifted.append(target_id)
+    return sorted(drifted)
+
+
+def _tool_sampling_penalty_targets(
+    slots_health: list[dict[str, Any]] | None,
+    gpu_profiles: Mapping[str, Mapping[str, Any]] | None,
+) -> list[str]:
+    risky: list[str] = []
+    for target_id, entry in _iter_model_targets(slots_health, gpu_profiles):
+        if entry.get("supports_tools") is not True:
+            continue
+        penalty = _extract_repeat_penalty(entry.get("extra_args"))
+        if penalty is not None and penalty > 1.05 and target_id not in risky:
+            risky.append(target_id)
+    return sorted(risky)
 
 
 def display_model_stem(value: str) -> str:
@@ -182,6 +267,7 @@ def build_ui_status(
     process_models: dict[int, str] | None = None,
     live_ids: list[str] | None = None,
     harnesses: list[dict[str, Any]] | None = None,
+    gpu_profiles: Mapping[str, Mapping[str, Any]] | None = None,
     generation: int | None = None,
     checked_at: str | None = None,
     last_ready_at: str | None = None,
@@ -383,6 +469,38 @@ def build_ui_status(
         )
         drift_issue["affected_harnesses"] = affected_harnesses
         optional.append(drift_issue)
+
+    alias_drifts = _profile_alias_drifts(slots_health, gpu_profiles)
+    if alias_drifts:
+        alias_issue = _issue(
+            "profile_alias_drift",
+            "configuration",
+            "optional",
+            "#/models",
+            "One or more model profiles use a non-generic ID that does not match the configured GGUF file; prefer generic role flags such as local or uncensored.",
+            "פרופיל מודל אחד או יותר משתמש בשם קשיח שאינו תואם לקובץ ה־GGUF המוגדר; מומלץ להשתמש בדגלי תפקיד גנריים כמו local או uncensored.",
+            action_en="Review models",
+            action_he="בדיקת מודלים",
+            action_code="review_models",
+        )
+        alias_issue["affected_targets"] = alias_drifts
+        optional.append(alias_issue)
+
+    penalty_targets = _tool_sampling_penalty_targets(slots_health, gpu_profiles)
+    if penalty_targets:
+        penalty_issue = _issue(
+            "tool_sampling_penalty_risk",
+            "configuration",
+            "optional",
+            "#/models",
+            "A tool-enabled model profile sets repeat-penalty above 1.05, which can corrupt JSON tool-call syntax.",
+            "פרופיל מודל התומך בכלים מגדיר repeat-penalty מעל 1.05, דבר שעלול לשבש תחביר JSON של קריאות כלים.",
+            action_en="Review sampling flags",
+            action_he="בדיקת דגלי דגימה",
+            action_code="review_sampling_flags",
+        )
+        penalty_issue["affected_targets"] = penalty_targets
+        optional.append(penalty_issue)
 
     return {
         "schema_version": 1,

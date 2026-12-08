@@ -350,11 +350,6 @@ class _HermesLeaseBlockedCpu(AssertionError):
     pass
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=_HermesLeaseBlockedCpu,
-    reason="The Hermes ingress gate rejects the whole harness during a Studio lease",
-)
 def test_studio_lease_leaves_pinned_hermes_cpu_available(tmp_path, monkeypatch):
     app, manager, _watcher = _app(tmp_path, monkeypatch, cpu_connection=True)
     calls = _patch_forward(monkeypatch)

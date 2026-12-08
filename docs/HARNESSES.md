@@ -76,6 +76,7 @@ RC evidence automatically.
 | Claude Code (local) | Anthropic Claude Code + LiteLLM bridge | 2.1.257, Documented 2026-09-01 | 2.1.220, Observed 2026-09-01 | Client canary **Unknown**; upgrade gap | `/harnesses/claude_code_local/v1` |
 | OpenCode | [anomalyco/opencode](https://github.com/anomalyco/opencode) | V2 schema, Documented 2026-12-03 (V1 snippet for 1.x pins such as Harness2's 1.14.18) | Not installed | Client canary **Unknown** | `/harnesses/opencode/v1` |
 | A0 Scribe | [adam10890/a0_scribe](https://github.com/adam10890/a0_scribe) | 0.1.0, Documented 2026-10-30; client PR adds 0.2.0 | Existing installation not upgraded | Isolated CPU source pilot Pass 2026-10-31 for bounded probes; installed hooks Unknown | `/harnesses/a0_scribe/v1` |
+| Scribe (Host) | Host clients (Hermes, Pi, delegated CLI workers); see `docs/scribe-integration.md` | n/a (router-side pin) | n/a | **Unknown** (no live smoke recorded) | `/harnesses/scribe/v1` |
 
 "Checked against docs" means the Imperium setup snippet was reviewed against
 that release's OpenAI-compatible / provider settings. It is not a substitute

@@ -347,7 +347,7 @@ For the managed Hermes path, keep `slot_chat` infrastructure-only in
   port: 8080
   host: 127.0.0.1
   role: chat
-  hermes_gpu_profile: ornith
+  hermes_gpu_profile: local
   enabled: true
   router_mode: false
 ```
@@ -359,6 +359,27 @@ and output defaults. Keeping those fields out of the slot prevents two copies
 of `extra_args` from drifting. The one-time migration may retain one backup of
 the old local fleet config; normal swaps update only process memory and the
 small atomic state file, not YAML or per-swap backups.
+
+Each profile may also set:
+
+- `compaction_threshold_ratio`, default `0.70` when omitted or invalid.
+- `reasoning_default`: `off`, `low`, `medium`, or `high`. Omitted or unknown
+  means `off`, so an older profile file does not start advertising thinking.
+  The OBLITERATED example stays `off`.
+- `reasoning_efforts`, a map of those levels to llama.cpp request fragments.
+  The built-in map is model-agnostic: `chat_template_kwargs.enable_thinking`,
+  plus `thinking_budget` 1024 / 8192 / 32768 for low / medium / high. `off`
+  sets `enable_thinking` false. A profile replaces a level entirely; unknown
+  levels are ignored. This map is not applied to chat requests yet.
+
+`GET /v1/models` reports those facts on `ornith`, `uncensored`, and `local`.
+Tools, vision, and JSON come from the profile. Reasoning support is true when
+the default is low, medium, or high. The compaction token count uses measured
+`effective_n_ctx` while that profile is loaded, and the configured context
+otherwise. `local` shows the loaded profile after a swap, and the `ornith`
+profile when nothing is loaded. The session follower still treats the name
+`local` as the `ornith` profile. Extra fields stay under `capabilities` and
+`meta`.
 
 The watcher reads Hermes SQLite in read-only mode and considers at most 32
 open, non-archived sessions whose `COALESCE(last_activity_at, started_at)` is
@@ -399,11 +420,16 @@ neither probe supplies a value, `effective_n_ctx` remains `Unknown` while
 `configured_n_ctx` remains separately visible.
 
 An explicit client `max_tokens` or `max_completion_tokens` is preserved.
-When neither is present, the selected profile may supply a default; Ornith is
-configured for 16,384. A `finish_reason=length` remains intact and the
-dashboard warns that the answer may be incomplete. The OBLITERATED profile
-keeps reasoning disabled. Current profiles declare `supports_vision: false`
-because no mmproj is loaded.
+When neither is present, the selected profile may supply a default (`local` is
+configured for 16,384 in the example). Profiles also clamp unsupported
+`reasoning_effort` values using explicit `supported_reasoning_efforts` or
+automatic Jinja template / `--reasoning off` inspection (emitting
+`X-A0-Router-Reasoning-Effort-Clamped`), and any unconfigured upstream Jinja
+`reasoning_effort` rejection is returned as `400 unsupported_reasoning_effort`
+rather than a generic `500`. Avoid `--repeat-penalty > 1.05` on tool-enabled
+profiles so JSON tool calls remain intact. A `finish_reason=length` remains
+intact and the dashboard warns that the answer may be incomplete. Current
+profiles declare `supports_vision: false` because no mmproj is loaded.
 
 Unload any other GPU-resident copy of the same weights (for example a local
 Ollama load) before starting the subprocess slot, or VRAM fit will fail.

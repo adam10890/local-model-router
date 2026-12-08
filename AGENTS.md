@@ -55,6 +55,9 @@ Do not introduce Agent Zero imports or assumptions into this codebase.
   silent fallbacks.
 - Dedicated harness paths are authoritative: one pinned model per connection,
   with Agent Zero's named chat/utility connections as the explicit exception.
+  Prefer generic role flags (`local`, `uncensored`, `slot_chat`) over specific
+  model-brand names in harness/profile keys; Imperium resolves the concrete
+  GGUF identity dynamically from the live slot.
 - Config previews and telemetry must redact secrets and never include prompt
   bodies.
 - Task handoffs are disclosure decisions: content class caps the least-trusted
@@ -131,6 +134,7 @@ Do not introduce Agent Zero imports or assumptions into this codebase.
 
 ## Verification
 
+- Before implementing a feature or cross-component change, apply the end-to-end verification checklist in `docs/testing.md` (`תכנן רחב, ממש צר`: map UI/API → auth → logic → source of truth, reuse existing components, and report `עבר` / `לא הורץ` / `חסום` honestly).
 - `python -m pytest tests/ -q` must pass with no fleet running.
 - `python -m py_compile` touched files.
 - For provider changes, run a `/health` + `/v1/chat/completions` smoke against
