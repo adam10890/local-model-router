@@ -17,7 +17,9 @@ async health checks.
   SDK is an optional extra).
 - `smart_router/` — failover chains + `SlotHealthChecker`.
 - `context_planner.py` / `context_calculator.py` — max-feasible context
-  planning for GGUF models.
+  planning for GGUF models. The planner does not cap a window at 262144
+  and does not read legacy context env aliases. The utilization ratio
+  lives only on the planner.
 - `compute_calculator.py` — deterministic closed-form real-time solver for
   unknown compute demand `C(M, T, N)` (VRAM/RAM footprint, hybrid/MoE/SWA KV
   and recurrent state, active-expert union scaling, throughput, wall-clock

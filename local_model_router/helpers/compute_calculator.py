@@ -368,19 +368,17 @@ def extract_slot_geometry(slot_cfg: Mapping[str, Any], *, models_dir: Optional[s
     else:
         quality_tier = "small"
 
-    ctx_pool = int(slot_cfg.get("context_size") or 32768)
+    raw_ctx = slot_cfg.get("context_size")
+    try:
+        ctx_pool = int(raw_ctx) if raw_ctx not in (None, "") else 0
+    except (TypeError, ValueError):
+        ctx_pool = 0
+    if ctx_pool < 0:
+        ctx_pool = 0
     parallel = max(1, int(slot_cfg.get("parallel_slots") or 1))
     kv_unified = _has_flag(extra_args, "--kv-unified", "-kvu")
-    per_slot_cap_raw = _extract_arg_value(extra_args, "--kv-unified-per-slot")
-    if per_slot_cap_raw:
-        try:
-            per_slot_cap = int(per_slot_cap_raw)
-        except ValueError:
-            per_slot_cap = ctx_pool
-    elif kv_unified:
-        per_slot_cap = ctx_pool
-    else:
-        per_slot_cap = max(2048, ctx_pool // parallel)
+    # One pool. A per-slot divisor is not a second context cap.
+    per_slot_cap = ctx_pool
 
     return ModelGeometry(
         slot_id=slot_id,

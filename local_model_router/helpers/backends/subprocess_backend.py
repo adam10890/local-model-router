@@ -28,6 +28,32 @@ import psutil
 from .base import BackendType, InferenceBackend, SlotStatus
 
 
+def _optional_context_size(raw: Any) -> Optional[int]:
+    """Return a positive context size. Missing values stay unset."""
+    if raw in (None, ""):
+        return None
+    try:
+        size = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return size if size > 0 else None
+
+
+def _sleep_idle_seconds(config: Dict[str, Any]) -> Optional[int]:
+    """Off unless the value is greater than the active window (default 900s)."""
+    raw = config.get("sleep_idle_seconds")
+    if raw in (None, "", False):
+        return None
+    try:
+        seconds = float(raw)
+        window = float(config.get("active_window_seconds") or 900)
+    except (TypeError, ValueError):
+        return None
+    if seconds > window:
+        return int(seconds)
+    return None
+
+
 class _OwnedProcess:
     """Small psutil adapter for a process adopted from persisted ownership state."""
 
@@ -574,7 +600,7 @@ class SubprocessBackend(InferenceBackend):
         binary = self._get_binary()
 
         port = int(config.get("port", 8080))
-        ctx = int(config.get("context_size", 8192))
+        ctx = _optional_context_size(config.get("context_size"))
         batch = int(config.get("batch_size", 512))
         threads = int(config.get("threads", 4))
         parallel = int(config.get("parallel_slots", 1))
@@ -617,14 +643,21 @@ class SubprocessBackend(InferenceBackend):
                 model_path = self._convert_wsl_path(model_path)
             cmd.extend(["-m", model_path])
 
+        # Context comes from the slot when it is set. There is no fixed fallback.
+        # -np stays at the configured parallel count. Fanout does not retune it.
+        if ctx is not None:
+            cmd.extend(["-c", str(ctx)])
         cmd += [
-            "-c", str(ctx),
             "-b", str(batch),
             "-t", str(threads),
             "-np", str(parallel),
             "--port", str(port),
             "--host", str(config.get("host") or "127.0.0.1"),
         ]
+        sleep_idle = _sleep_idle_seconds(config)
+        extra_preview = [str(item) for item in config.get("extra_args") or []]
+        if sleep_idle is not None and "--sleep-idle-seconds" not in extra_preview:
+            cmd.extend(["--sleep-idle-seconds", str(sleep_idle)])
 
         alias = str(config.get("model_id") or "").strip()
         if alias:

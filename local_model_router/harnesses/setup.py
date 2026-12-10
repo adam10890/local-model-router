@@ -17,7 +17,7 @@ def _setup(
     connections: list[Dict[str, Any]],
     *,
     supports_vision: bool = False,
-    context_length: int = 32768,
+    context_length: Optional[int] = None,
 ) -> Dict[str, str]:
     first = connections[0]
     base_url = first["base_url"]
@@ -35,28 +35,32 @@ def _setup(
     if profile.kind == "hermes":
         # Shape aligned with Hermes Agent v0.21.0 custom / named OpenAI-compatible
         # providers (https://hermes-agent.nousresearch.com/docs/integrations/providers).
+        lines = [
+            "model:",
+            "  default: local",
+            "  provider: custom",
+            f"  base_url: {base_url}",
+            "  api_key: ${ROUTER_API_KEY:-local}",
+        ]
+        if context_length:
+            lines.append(f"  context_length: {int(context_length)}")
+        lines.extend([
+            f"  supports_vision: {vision_flag}",
+            "# Optional named entry (same endpoint). Prefer provider: custom above.",
+            "providers:",
+            "  imperium:",
+            "    name: Imperium",
+            f"    base_url: {base_url}",
+            "    api_key: ${ROUTER_API_KEY:-local}",
+            "    transport: chat_completions",
+            "    default_model: local",
+            "    models: [local, uncensored]",
+            "    discover_models: true",
+        ])
         return {
             "target": "Hermes model provider settings (%LOCALAPPDATA%\\hermes\\config.yaml on Windows)",
             "format": "yaml",
-            "content": (
-                "model:\n"
-                "  default: local\n"
-                "  provider: custom\n"
-                f"  base_url: {base_url}\n"
-                "  api_key: ${ROUTER_API_KEY:-local}\n"
-                f"  context_length: {context_length}\n"
-                f"  supports_vision: {vision_flag}\n"
-                "# Optional named entry (same endpoint). Prefer provider: custom above.\n"
-                "providers:\n"
-                "  imperium:\n"
-                "    name: Imperium\n"
-                f"    base_url: {base_url}\n"
-                "    api_key: ${ROUTER_API_KEY:-local}\n"
-                "    transport: chat_completions\n"
-                "    default_model: local\n"
-                "    models: [local, uncensored]\n"
-                "    discover_models: true"
-            ),
+            "content": "\n".join(lines),
         }
     if profile.kind == "agent_zero":
         labels = {"chat": "Main model", "utility": "Utility model"}
@@ -232,7 +236,13 @@ def setup_manifest(
     default_caps = connections[0].get("capabilities") or {}
     supports_vision = bool(default_caps.get("vision"))
     first_connection = next(iter(profile.connections.values()))
-    context_length = int(context_map.get(first_connection.name) or 32768)
+    raw_context = context_map.get(first_connection.name)
+    try:
+        context_length = int(raw_context) if raw_context else None
+    except (TypeError, ValueError):
+        context_length = None
+    if context_length is not None and context_length <= 0:
+        context_length = None
     return {
         "harness_id": profile.harness_id,
         "display_name": profile.display_name,

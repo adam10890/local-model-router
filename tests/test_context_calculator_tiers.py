@@ -2,9 +2,9 @@
 
 from local_model_router.helpers.context_calculator import (
     ContextUtilization,
-    EFFECTIVE_CTX_RATIO,
     utilization_zone,
 )
+from local_model_router.helpers.context_planner import DEFAULT_EFFECTIVE_CTX_RATIO as EFFECTIVE_CTX_RATIO
 
 
 class TestUtilizationZone:

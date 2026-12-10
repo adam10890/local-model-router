@@ -11,6 +11,8 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -70,7 +72,6 @@ SECRET_PATTERNS = [
     ("private_key_block", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
 ]
 BASE_ARGV = {
-    "pi": ["pi", "--provider", "lmm-coding", "--model", "utility", "-p", "--no-session"],
     "codex": ["codex", "exec"],
 }
 
@@ -128,6 +129,8 @@ def base_argv(executor, claude_model):
             "--disallowedTools", r"Read(*private*),Read(*.env*),Read(*.hermes\config*)",
             "--no-session-persistence",
         ]
+    if executor == "pi":
+        return ["pi", "-p", "--no-session"]
     return list(BASE_ARGV[executor])
 
 
@@ -358,6 +361,164 @@ def cmd_run_job(a):
     emit(result)
 
 
+PI_BASE_URL = "http://127.0.0.1:9000/harnesses/pi/v1"
+PI_TOOLS = "read,edit,write,bash"
+_MEMBER_NAME = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+
+
+class FanoutError(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _router_json(method, path, body, group):
+    base = os.environ.get("IMPERIUM_URL", "http://127.0.0.1:9000").rstrip("/")
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    headers = {"Accept": "application/json", "x-agent-id": "hermes", "x-parallel-group": group}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    key = os.environ.get("IMPERIUM_API_KEY")
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    request = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if method == "DELETE" and exc.code == 404:
+            return {"ok": True, "released": False}
+        raise FanoutError("reservation_failed") from None
+
+
+def _default_reserve(group, members, ttl):
+    return _router_json(
+        "POST", "/fleet/capacity/reservations",
+        {"group": group, "members": members, "ttl_seconds": ttl}, group,
+    )
+
+
+def _default_release(group, member):
+    _router_json("DELETE", f"/fleet/capacity/reservations/{group}/{member}", None, group)
+
+
+def _default_spawn(argv, env, cwd):
+    try:
+        proc = subprocess.run(
+            argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=TIMEOUT_S,
+        )
+        return proc.returncode, as_text(proc.stdout) + as_text(proc.stderr)
+    except subprocess.TimeoutExpired as exc:
+        return -1, as_text(exc.stdout) + as_text(exc.stderr) + "\nTIMEOUT"
+    except OSError:
+        return 127, "worker did not start"
+
+
+def _pi_prefix():
+    raw = os.environ.get("WORKER_PI_PREFIX")
+    if raw:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list) and parsed:
+            return [str(item) for item in parsed]
+    return ["pi"]
+
+
+def run_fanout(group, pages, *, tools=PI_TOOLS, brief_dir=None, sys_file=None, ttl=3600,
+               jobs_root=None, reserve=None, release=None, spawn=None):
+    """Reserve B(N), run one isolated Pi per page, record outcomes, then release."""
+    if not _MEMBER_NAME.fullmatch(group or ""):
+        raise FanoutError("invalid_group")
+    members = []
+    for page in pages:
+        name = str(page).strip()
+        if not _MEMBER_NAME.fullmatch(name):
+            raise FanoutError("invalid_member")
+        if name not in members:
+            members.append(name)
+    if not members:
+        raise FanoutError("pages_required")
+    reserve = reserve or _default_reserve
+    release = release or _default_release
+    spawn = spawn or _default_spawn
+    root = Path(jobs_root) if jobs_root else jobs_dir() / "fanout" / group
+    reserved = False
+    released = []
+    try:
+        payload = reserve(group, members, ttl)
+        reserved = True
+        budget = payload.get("context_budget") if isinstance(payload, dict) else None
+        if not isinstance(budget, int) or budget <= 0:
+            raise FanoutError("context_budget_unavailable")
+        sys_text = Path(sys_file).read_text(encoding="utf-8") if sys_file else "Work only inside the attached brief.\n"
+        brief_root = Path(brief_dir) if brief_dir else None
+        scribe_sink.init_work_page(group, group, "Pi fanout", [], members)
+        workers = []
+        for member in members:
+            agent_dir = root / member
+            agent_dir.mkdir(parents=True, exist_ok=True)
+            source = brief_root / f"{member}.md" if brief_root else None
+            brief = source.read_text(encoding="utf-8") if source is not None and source.is_file() else f"Page: {member}\n"
+            brief_path = agent_dir / "brief.md"
+            sys_path = agent_dir / "sys.md"
+            brief_path.write_text(brief, encoding="utf-8")
+            sys_path.write_text(sys_text, encoding="utf-8")
+            models = {
+                "providers": {
+                    "imperium": {
+                        "baseUrl": PI_BASE_URL,
+                        "api": "openai-completions",
+                        "headers": {"x-agent-id": f"pi-{member}", "x-parallel-group": group},
+                        "models": [{"id": "local", "name": "Imperium", "contextWindow": budget}],
+                    }
+                }
+            }
+            (agent_dir / "models.json").write_text(json.dumps(models, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            argv = [*_pi_prefix(), "-p", "--no-session", "-ne", "--tools", tools, "--append-system-prompt", str(sys_path), "@" + str(brief_path)]
+            env = os.environ.copy()
+            env["PI_CODING_AGENT_DIR"] = str(agent_dir)
+            try:
+                code, output = spawn(argv, env, str(agent_dir))
+            except Exception:
+                code, output = 127, "worker did not start"
+            status = "done" if code == 0 else "failed"
+            summary = redact(output or "")[:300] or status
+            try:
+                rec = scribe_sink.record_worker_outcome(
+                    group, member, "pi", status, summary, [f"page {member}"],
+                    blockers="" if status == "done" else summary,
+                )
+                pnp_ok = bool(rec["ok"])
+            except Exception:
+                pnp_ok = False
+            workers.append({
+                "member": member, "status": status, "exit_code": code,
+                "pnp_ok": pnp_ok, "agent_dir": str(agent_dir),
+            })
+        return {
+            "ok": all(item["status"] == "done" and item["pnp_ok"] for item in workers),
+            "group": group, "context_budget": budget, "n_eff": payload.get("n_eff"),
+            "workers": workers, "released": released,
+        }
+    finally:
+        if reserved:
+            for member in members:
+                try:
+                    release(group, member)
+                    released.append(member)
+                except Exception:
+                    pass
+
+
+def cmd_fanout(a):
+    pages = [part.strip() for part in a.pages.split(",") if part.strip()]
+    try:
+        result = run_fanout(a.group, pages, tools=a.tools, brief_dir=a.brief_dir, sys_file=a.sys_file, ttl=a.ttl)
+    except FanoutError as exc:
+        emit({"ok": False, "error": exc.code}, 1)
+    emit(result)
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="worker_dispatch.py")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -385,13 +546,23 @@ def build_parser():
     sub.add_parser("list-jobs")
     rp = sub.add_parser("_run-job")
     rp.add_argument("manifest")
+    fp = sub.add_parser("fanout")
+    fp.add_argument("--group", required=True)
+    fp.add_argument("--pages", required=True)
+    fp.add_argument("--tools", default=PI_TOOLS)
+    fp.add_argument("--brief-dir")
+    fp.add_argument("--sys-file")
+    fp.add_argument("--ttl", type=int, default=3600)
     return p
 
 
 def main(argv=None):
     sys.stdout.reconfigure(encoding="utf-8")
     a = build_parser().parse_args(argv)
-    handlers = {"launch": cmd_launch, "status": cmd_status, "list-jobs": cmd_list, "_run-job": cmd_run_job}
+    handlers = {
+        "launch": cmd_launch, "status": cmd_status, "list-jobs": cmd_list,
+        "_run-job": cmd_run_job, "fanout": cmd_fanout,
+    }
     try:
         handlers[a.cmd](a)
     except Exception as e:

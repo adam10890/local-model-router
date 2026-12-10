@@ -383,6 +383,8 @@ class HermesGpuConfig:
     default_profile: str = "local"
     swap_wait_seconds: float = 0.0
     lease_wait_seconds: float = 0.0
+    sleep_idle_seconds: Optional[float] = None
+    hermes_restart_command: tuple[str, ...] = ()
     probed_reasoning_efforts: dict[str, tuple[str, ...]] = field(default_factory=dict, repr=False)
 
     @property
@@ -468,6 +470,30 @@ def default_hermes_home() -> Path:
     return Path.home() / "AppData" / "Local" / "hermes"
 
 
+def _optional_sleep_idle(raw: Any, active_window_seconds: float) -> Optional[float]:
+    """Off unless the value is greater than the Hermes active window."""
+    if raw in (None, "", False):
+        return None
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(seconds) or seconds <= active_window_seconds:
+        return None
+    return seconds
+
+
+def _restart_command(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, dict):
+        return ()
+    command = raw.get("restart_command")
+    if not isinstance(command, list) or not command:
+        return ()
+    if not all(isinstance(item, str) and item.strip() for item in command):
+        return ()
+    return tuple(command)
+
+
 def load_hermes_gpu_config(path: Path, fleet_config_path: str | os.PathLike[str]) -> Optional[HermesGpuConfig]:
     if not path.is_file():
         return None
@@ -499,6 +525,9 @@ def load_hermes_gpu_config(path: Path, fleet_config_path: str | os.PathLike[str]
     except (TypeError, ValueError):
         backoff = (15.0, 60.0)
     default_profile = resolve_profile_key(data.get("default_profile") or "local", profiles) or next(iter(profiles))
+    active_window = number("active_window_seconds", 900.0, 1.0)
+    sleep_idle = _optional_sleep_idle(data.get("sleep_idle_seconds"), active_window)
+    restart_command = _restart_command(data.get("hermes_sync"))
     env_wait = os.environ.get(_SWAP_WAIT_ENV)
     if env_wait is None:
         env_wait = os.environ.get(_SWAP_WAIT_LEGACY_ENV)
@@ -506,7 +535,9 @@ def load_hermes_gpu_config(path: Path, fleet_config_path: str | os.PathLike[str]
     return HermesGpuConfig(
         slot_id=str(data.get("slot_id") or "slot_chat"),
         poll_seconds=number("poll_seconds", 3.0, 1.0),
-        active_window_seconds=number("active_window_seconds", 900.0, 1.0),
+        active_window_seconds=active_window,
+        sleep_idle_seconds=sleep_idle,
+        hermes_restart_command=restart_command,
         session_limit=integer("session_limit", 32, 1, 32),
         drain_notice_seconds=number("drain_notice_seconds", 60.0, 0.0),
         max_start_attempts=integer("max_start_attempts", 3, 1, 3),
@@ -598,6 +629,7 @@ class HermesModelWatcher:
     probe_fn: Optional[ProbeFn] = None
     publish_fn: Optional[PublishFn] = None
     clear_fn: Optional[ClearFn] = None
+    hermes_sync: Any = None
     sleep_fn: SleepFn = asyncio.sleep
     desired: Optional[str] = None
     loaded: Optional[str] = None
@@ -911,7 +943,12 @@ class HermesModelWatcher:
         profile["extra_args"] = args
         if not speculative:
             profile["extra_args"] = _without_speculative(list(profile.get("extra_args") or []))
-        return {**self._base_slot_config, **profile, "hermes_gpu_profile": profile_id}
+        launch = {**self._base_slot_config, **profile, "hermes_gpu_profile": profile_id}
+        sleep_idle = self.cfg.sleep_idle_seconds
+        if sleep_idle is not None and sleep_idle > self.cfg.active_window_seconds:
+            launch["sleep_idle_seconds"] = sleep_idle
+            launch["active_window_seconds"] = self.cfg.active_window_seconds
+        return launch
 
     def _validate_profile(self, profile_id: str) -> None:
         profile = self.cfg.profiles[profile_id]
@@ -1304,6 +1341,11 @@ class HermesModelWatcher:
             self.publish_fn(profile_id, model_id, self.effective_n_ctx)
         self._published_profile = profile_id
         self._published_context = published_context
+        if self.hermes_sync is not None:
+            try:
+                self.hermes_sync.on_pool_size(self.effective_n_ctx)
+            except Exception:
+                logger.warning("Hermes context sync failed")
 
     def _clear_loaded_runtime(self) -> None:
         self._observed_model = None

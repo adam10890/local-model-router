@@ -963,6 +963,12 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
             "x-a0-fleet-queue-depth": str(current["queued"]),
             "x-a0-fleet-vram-available-gb": "unknown",
         }
+        if agent.parallel_group:
+            headers["x-parallel-group"] = agent.parallel_group
+            if ctx.capacity is not None:
+                budget = ctx.capacity.context_budget_tokens()
+                if budget is not None:
+                    headers["x-context-budget"] = str(budget)
         if swap_wait_state["resolved"] and swap_wait_state["ms"] > 0:
             headers["x-a0-router-swap-wait-ms"] = str(swap_wait_state["ms"])
         holds = ctx.triggers.active_holds(ctx)

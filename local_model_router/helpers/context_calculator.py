@@ -8,10 +8,6 @@ from pathlib import Path
 
 log = logging.getLogger("local_model_router.context_calculator")
 
-# context_planner.DEFAULT_EFFECTIVE_CTX_RATIO â€” history is bounded to ~70% of
-# the window, leaving headroom for the system prompt and the response.
-EFFECTIVE_CTX_RATIO = 0.70
-
 # Inclusive upper bound of each zone, as a fraction of the full window.
 _ZONE_GREEN_MAX = 0.50
 _ZONE_YELLOW_MAX = 0.70
@@ -61,7 +57,11 @@ class ContextUtilization:
     @property
     def effective_budget(self) -> int:
         """Tokens allowed before the request is considered over budget."""
-        return int(self.total * EFFECTIVE_CTX_RATIO)
+        try:
+            from local_model_router.helpers.context_planner import DEFAULT_EFFECTIVE_CTX_RATIO
+        except ImportError:  # pragma: no cover - standalone helper import mode
+            from context_planner import DEFAULT_EFFECTIVE_CTX_RATIO
+        return int(self.total * DEFAULT_EFFECTIVE_CTX_RATIO)
 
     @property
     def over_budget(self) -> bool:

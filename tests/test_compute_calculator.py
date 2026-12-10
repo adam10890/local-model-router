@@ -132,7 +132,7 @@ def test_geometry_extraction_hybrid_moe_and_cpu_swa(tmp_path, monkeypatch):
     assert moe_geom.layers_linear == 30
     assert moe_geom.offloaded_cpu_weight_bytes == int(10.73 * GIB)
     assert moe_geom.device_weight_bytes == int(28.77 * GIB) - int(10.73 * GIB)
-    assert moe_geom.per_slot_ctx_cap == 65536
+    assert moe_geom.per_slot_ctx_cap == 131072
     assert moe_geom.kv_bytes_per_token == 21120.0
     assert moe_geom.fixed_state_bytes_per_seq == 30 * 4096 * (128 + 4) * 4
 

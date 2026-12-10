@@ -52,6 +52,7 @@ from .hermes_model_watcher import (
     load_hermes_gpu_config,
     pin_extra_ids,
 )
+from .hermes_sync import HermesSync, HermesSyncConfig
 from .http_client import SharedHttpClient
 from .models_listing import FetchFn
 from .observer import ObserverBackend
@@ -267,12 +268,24 @@ def create_app(
         evaluation_snapshot_fn=lambda: ctx.store.latest_model_snapshot("model_evaluation"),
         manager_factory=(lambda: shared_manager) if shared_manager is not None else None,
     )
+    hermes_sync = (
+        HermesSync(
+            HermesSyncConfig(
+                restart_command=tuple(gpu_cfg.hermes_restart_command),
+                drain_notice_seconds=gpu_cfg.drain_notice_seconds,
+            ),
+            inflight=lambda agent_id: ctx.store.open_request_count(agent_id),
+        )
+        if gpu_cfg is not None
+        else None
+    )
     hermes_watcher = (
         HermesModelWatcher(
             cfg=gpu_cfg,
             pin=ctx.pin_hermes_gpu,
             publish_fn=ctx.publish_hermes_gpu,
             clear_fn=ctx.clear_hermes_gpu,
+            hermes_sync=hermes_sync,
             manager_factory=lambda: shared_manager,
         )
         if (

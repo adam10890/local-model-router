@@ -35,7 +35,10 @@ point: `__main__.py` (`python -m local_model_router`).
 - `observer.py` owns read-only fleet views; it never mutates state.
 - `fleet_manager.py` owns agent identity, per-slot admission queues, SQLite state.
 - `capacity.py` owns the live llama-server capacity poller, EWMA trackers,
-  and the pure parallel / CPU-overflow / GPU-swap decision.
+  Pi fanout context reservations, and the pure parallel / CPU-overflow /
+  GPU-swap decision.
+- `hermes_sync.py` owns the optional Hermes restart when the published
+  context pool changes. It does not edit Hermes config files.
 - `fleet_control.py` owns the opt-in start/stop facade over
   `helpers/llama_cpp_manager.BackendManager`.
 - `readiness.py` turns setup, runtime, model, and fleet state into the stable
@@ -116,8 +119,17 @@ point: `__main__.py` (`python -m local_model_router`).
   unreachable server does not block the request path. Client identity and
   requested role cannot select a lane. `scribe` keeps its dedicated queue.
   A pinned harness never moves to CPU. `/fleet/status` exposes the queues.
-  `GET /fleet/capacity` exposes the live snapshot, KV budget, and reason
-  counts (`capacity:parallel`, `capacity:swap`, `capacity:cpu_overflow`).
+  `GET /fleet/capacity` exposes the live snapshot, KV budget, context
+  budget, and reason counts (`capacity:parallel`, `capacity:swap`,
+  `capacity:cpu_overflow`). `POST /fleet/capacity/reservations` reserves a
+  Pi fanout group. `DELETE /fleet/capacity/reservations/{group}/{member}`
+  releases one member; expired reservations drop out without a delete.
+  `B(N) = (P - M) / N_eff` with `N_eff = max(active reservations, 1)`.
+  Zero reservations means solo Hermes and `B(1) = P - M`. Scale-down holds
+  the previous `N_eff` for `T_cool = max(2 * POLL_INTERVAL_S, 30s)`.
+  `x-parallel-group` is read next to `x-agent-id`. `sleep_idle_seconds` is
+  off unless it is greater than `active_window_seconds` (900). The GPU hot
+  path stays `-np 3`, `--kv-unified`, and `--cache-idle-slots`.
 - `GET /fleet/status` `compute.console_input_age_ms` is the elapsed milliseconds
   since the last input in the active Windows console session. `0` is a verified
   reading. `null` means the session or measurement could not be verified. The

@@ -113,6 +113,76 @@ async def fleet_capacity(ctx: RouterContext, request: Request) -> JSONResponse:
     return JSONResponse(payload)
 
 
+def _reservation_error(code: str, status: int) -> JSONResponse:
+    return JSONResponse({"ok": False, "error": code}, status_code=status)
+
+
+async def fleet_capacity_reserve(ctx: RouterContext, request: Request) -> JSONResponse:
+    """Reserve Pi fanout members and return ``B(N)``. No prompt bodies."""
+    if ctx.capacity is None:
+        return _reservation_error("capacity_unavailable", 503)
+    try:
+        body = await request.json()
+    except Exception:
+        return _reservation_error("invalid_json", 400)
+    if not isinstance(body, dict):
+        return _reservation_error("invalid_json", 400)
+    try:
+        agent = identity_from_headers(request.headers, body)
+    except ValueError:
+        return _reservation_error("invalid_priority", 422)
+    group = body.get("group") or agent.parallel_group
+    header_group = str(request.headers.get("x-parallel-group") or "").strip()
+    if header_group and group and str(group) != header_group:
+        return _reservation_error("group_mismatch", 400)
+    ttl = body.get("ttl_seconds", body.get("ttl", 3600))
+    try:
+        reserved = ctx.capacity.reservations.reserve(
+            str(group or ""),
+            body.get("members"),
+            ttl,
+            agent_id=agent.agent_id,
+        )
+    except ValueError as exc:
+        return _reservation_error(str(exc), 400)
+    budget = ctx.capacity.snapshot()["context_budget"]
+    return JSONResponse({
+        "ok": True,
+        **reserved,
+        "context_budget": budget["budget_tokens"],
+        "pool_tokens": budget["pool_tokens"],
+        "margin_tokens": budget["margin_tokens"],
+        "n_eff": budget["n_eff"],
+        "active_reservations": budget["active_reservations"],
+        "cooling": budget["cooling"],
+        "agent_id": agent.agent_id,
+        "parallel_group": agent.parallel_group or str(group or ""),
+    })
+
+
+async def fleet_capacity_release(ctx: RouterContext, request: Request) -> JSONResponse:
+    """Drop one fanout member. A missing member is already released."""
+    if ctx.capacity is None:
+        return _reservation_error("capacity_unavailable", 503)
+    group = str(request.path_params.get("group") or "")
+    member = str(request.path_params.get("member") or "")
+    try:
+        released = ctx.capacity.reservations.release(group, member)
+    except ValueError as exc:
+        return _reservation_error(str(exc), 400)
+    budget = ctx.capacity.snapshot()["context_budget"]
+    return JSONResponse({
+        "ok": True,
+        "released": released,
+        "group": group,
+        "member": member,
+        "context_budget": budget["budget_tokens"],
+        "n_eff": budget["n_eff"],
+        "active_reservations": budget["active_reservations"],
+        "cooling": budget["cooling"],
+    })
+
+
 async def fleet_status(ctx: RouterContext, request: Request) -> JSONResponse:
     slots = ctx.observer.get_slots()
     snapshot = slots_model_snapshot(slots)
@@ -1144,6 +1214,16 @@ def build_fleet_routes(ctx: RouterContext) -> list[Route]:
         Route("/health/slots", ctx.protected(ctx.bind(health_slots))),
         Route("/fleet/status", ctx.protected(ctx.bind(fleet_status))),
         Route("/fleet/capacity", ctx.protected(ctx.bind(fleet_capacity))),
+        Route(
+            "/fleet/capacity/reservations",
+            ctx.protected(ctx.bind(fleet_capacity_reserve)),
+            methods=["POST"],
+        ),
+        Route(
+            "/fleet/capacity/reservations/{group}/{member}",
+            ctx.protected(ctx.bind(fleet_capacity_release)),
+            methods=["DELETE"],
+        ),
         Route("/fleet/workload-events", ctx.protected(ctx.bind(fleet_workload_event)), methods=["POST"]),
         Route("/fleet/mode", ctx.protected(ctx.bind(fleet_mode_get))),
         Route("/fleet/mode", ctx.protected(control_gated(ctx, ctx.bind(fleet_mode_set))), methods=["POST"]),
