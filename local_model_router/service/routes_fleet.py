@@ -1148,9 +1148,23 @@ async def _run_fleet_calculator(
     if isinstance(hardware_override, dict):
         hw_cfg.update(hardware_override)
 
+    calc_slots = [
+        dict(slot)
+        for slot in (fleet_conf.get("active_slots") or ctx.observer.get_slots() or [])
+        if isinstance(slot, dict)
+    ]
+    live_ctx = (
+        ctx.hermes_watcher.effective_n_ctx
+        if ctx.hermes_watcher is not None
+        else None
+    )
+    if live_ctx:
+        for slot in calc_slots:
+            if str(slot.get("id") or "") == gpu_slot_id and not slot.get("n_ctx"):
+                slot["n_ctx"] = live_ctx
     result = await asyncio.to_thread(
         solve_fleet_allocation,
-        slots=fleet_conf.get("active_slots") or ctx.observer.get_slots(),
+        slots=calc_slots,
         slot_defaults=fleet_conf.get("slot_defaults"),
         gpu_profiles=gpu_profiles,
         gpu_slot_id=gpu_slot_id,

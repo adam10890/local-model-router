@@ -274,7 +274,7 @@ def create_app(
                 restart_command=tuple(gpu_cfg.hermes_restart_command),
                 drain_notice_seconds=gpu_cfg.drain_notice_seconds,
             ),
-            inflight=lambda agent_id: ctx.store.open_request_count(agent_id),
+            inflight=lambda _scope: ctx.store.open_request_count_all(),
         )
         if gpu_cfg is not None
         else None

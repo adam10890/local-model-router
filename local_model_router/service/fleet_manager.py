@@ -433,6 +433,17 @@ class FleetStore:
             ).fetchone()
         return int(row["n"] if row else 0)
 
+    def open_request_count_all(self) -> int:
+        """Every in-flight request. Hermes often omits ``x-agent-id``."""
+        with self._db() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM requests
+                WHERE status NOT IN ('completed', 'failed', 'rejected')
+                """
+            ).fetchone()
+        return int(row["n"] if row else 0)
+
     def update_request(
         self,
         request_id: str,

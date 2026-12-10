@@ -244,6 +244,49 @@ class ModelGeometry:
     confidence: str    # "high" | "medium"
 
 
+def _positive_ctx(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or value in (None, ""):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _context_pool(
+    slot_cfg: Mapping[str, Any],
+    meta: Any,
+    kv_per_tok: float,
+    device_weights: int,
+) -> int:
+    """Live ``n_ctx``, then a fit estimate, then the GGUF train window.
+
+    A missing ``context_size`` is not a zero pool and not a fixed fallback.
+    """
+    for key in ("context_size", "n_ctx", "effective_n_ctx", "live_n_ctx", "pool_tokens"):
+        found = _positive_ctx(slot_cfg.get(key))
+        if found:
+            return found
+    train = _positive_ctx(getattr(meta, "n_ctx_train", None)) if meta is not None else None
+    if slot_cfg.get("fit") is True and kv_per_tok and kv_per_tok > 0:
+        budget = _positive_ctx(slot_cfg.get("vram_budget_bytes"))
+        if budget is None:
+            mib = _positive_ctx(slot_cfg.get("vram_budget_mib"))
+            budget = mib * 1024 * 1024 if mib else None
+        if budget:
+            target_mib = _positive_ctx(slot_cfg.get("fit_target_mib")) or 1024
+            free = budget - max(0, int(device_weights)) - target_mib * 1024 * 1024
+            if free > 0:
+                derived = int(free // float(kv_per_tok))
+                derived = (derived // 1024) * 1024
+                if train:
+                    derived = min(derived, train)
+                if derived > 0:
+                    return derived
+    return train or 0
+
+
 def extract_slot_geometry(slot_cfg: Mapping[str, Any], *, models_dir: Optional[str] = None) -> ModelGeometry:
     slot_id = str(slot_cfg.get("id") or "slot")
     extra_args = list(slot_cfg.get("extra_args") or [])
@@ -368,17 +411,14 @@ def extract_slot_geometry(slot_cfg: Mapping[str, Any], *, models_dir: Optional[s
     else:
         quality_tier = "small"
 
-    raw_ctx = slot_cfg.get("context_size")
-    try:
-        ctx_pool = int(raw_ctx) if raw_ctx not in (None, "") else 0
-    except (TypeError, ValueError):
-        ctx_pool = 0
-    if ctx_pool < 0:
-        ctx_pool = 0
     parallel = max(1, int(slot_cfg.get("parallel_slots") or 1))
     kv_unified = _has_flag(extra_args, "--kv-unified", "-kvu")
-    # One pool. A per-slot divisor is not a second context cap.
-    per_slot_cap = ctx_pool
+    ctx_pool = _context_pool(slot_cfg, meta, kv_per_tok, device_weights)
+    # Unified KV is one pool. Without that flag llama.cpp divides the pool.
+    if kv_unified or ctx_pool <= 0:
+        per_slot_cap = ctx_pool
+    else:
+        per_slot_cap = max(1, ctx_pool // parallel)
 
     return ModelGeometry(
         slot_id=slot_id,
@@ -751,6 +791,8 @@ def solve_fleet_allocation(
         if not raw_slot.get("enabled", True):
             continue
         merged = {**defaults_dict, **dict(raw_slot)}
+        if vram_total_bytes and not merged.get("vram_budget_bytes"):
+            merged["vram_budget_bytes"] = vram_total_bytes
         sid = str(merged.get("id") or "")
         if gpu_profiles and sid == gpu_slot_id:
             prof_key = (

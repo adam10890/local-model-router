@@ -11,9 +11,11 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -130,7 +132,9 @@ def base_argv(executor, claude_model):
             "--no-session-persistence",
         ]
     if executor == "pi":
-        return ["pi", "-p", "--no-session"]
+        # Pin the local Imperium provider. A bare `pi` follows the user's default,
+        # which may be a cloud provider.
+        return ["pi", "--provider", "imperium", "--model", "local", "-p", "--no-session"]
     return list(BASE_ARGV[executor])
 
 
@@ -181,12 +185,13 @@ def run_job(mpath):
     argv = list(m["argv"])
     argv[0] = shutil.which(argv[0]) or argv[0]
     pi = m["executor"] == "pi"  # pi gets the brief as an @file; claude/codex read stdin
+    child_env = pi_worker_env(os.environ, jd) if pi else None
     # pi resolves to pi.cmd, so argv passes through cmd.exe: never put brief text on the
     # command line (& | % ^ would be interpreted). Only a fixed message and our own path go there.
     cmd = argv + ["@" + str(jd / "brief.md"), "Execute the task brief in the attached file."] if pi else argv
     io = {"stdin": subprocess.DEVNULL} if pi else {"input": brief.encode("utf-8")}
     try:
-        p = subprocess.run(cmd, cwd=m["target_dir"], capture_output=True, timeout=TIMEOUT_S, **io)
+        p = subprocess.run(cmd, cwd=m["target_dir"], capture_output=True, timeout=TIMEOUT_S, env=child_env, **io)
         rc, out = p.returncode, as_text(p.stdout) + as_text(p.stderr)
     except subprocess.TimeoutExpired as e:
         rc, out = -1, as_text(e.stdout) + as_text(e.stderr) + "\nTIMEOUT"
@@ -301,6 +306,8 @@ def cmd_launch(a):
     cid, short = r["commitment_id"], r["short_id"]
 
     scribe_sink.pnp_update(session, "execution_log", json.dumps({"step_id": a.step_id, "status": "running"}))
+    if executor == "pi":
+        write_pi_models(jd, agent_id="pi-launch", group="")
     manifest = {"job_id": job, "commitment_id": cid, "short_id": short, "executor": executor,
                 "requested_executor": a.executor, "argv": base_argv(executor, a.claude_model),
                 "target_dir": a.target_dir, "pnp_session": session, "step_id": a.step_id,
@@ -361,9 +368,83 @@ def cmd_run_job(a):
     emit(result)
 
 
-PI_BASE_URL = "http://127.0.0.1:9000/harnesses/pi/v1"
 PI_TOOLS = "read,edit,write,bash"
+FANOUT_TTL_S = TIMEOUT_S + 300
 _MEMBER_NAME = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+_CLOUD_ENV = {
+    "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_API_KEY",
+    "GOOGLE_API_KEY", "XAI_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY",
+    "MISTRAL_API_KEY", "COHERE_API_KEY", "TOGETHER_API_KEY", "FIREWORKS_API_KEY",
+    "DEEPSEEK_API_KEY", "PERPLEXITY_API_KEY", "AZURE_OPENAI_API_KEY",
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+}
+_CLOUD_PREFIXES = (
+    "OPENAI_", "ANTHROPIC_", "GEMINI_", "GOOGLE_API", "XAI_", "OPENROUTER_",
+    "GROQ_", "MISTRAL_", "COHERE_", "AZURE_OPENAI_", "DEEPSEEK_", "PERPLEXITY_",
+)
+_KEEP_ENV = {"IMPERIUM_API_KEY", "ROUTER_API_KEY", "IMPERIUM_URL", "IMPERIUM_REPO"}
+
+
+def imperium_root():
+    return os.environ.get("IMPERIUM_URL", "http://127.0.0.1:9000").rstrip("/")
+
+
+def pi_base_url():
+    root = imperium_root()
+    if root.endswith("/v1"):
+        root = root[:-3]
+    return root + "/harnesses/pi/v1"
+
+
+def fanout_ttl(requested):
+    """Reservation lifetime must outlast the worker timeout."""
+    try:
+        ttl = int(requested)
+    except (TypeError, ValueError):
+        ttl = FANOUT_TTL_S
+    if ttl < TIMEOUT_S + 60:
+        ttl = TIMEOUT_S + 60
+    return min(ttl, 86400)
+
+
+def pi_worker_env(source, agent_dir):
+    """Child env for a local Pi process. Cloud provider keys are removed."""
+    env = {}
+    for key, value in source.items():
+        if key in _KEEP_ENV:
+            env[key] = value
+            continue
+        if key in _CLOUD_ENV or key.startswith(_CLOUD_PREFIXES):
+            continue
+        env[key] = value
+    if env.get("IMPERIUM_API_KEY") and "ROUTER_API_KEY" not in env:
+        env["ROUTER_API_KEY"] = env["IMPERIUM_API_KEY"]
+    env["PI_CODING_AGENT_DIR"] = str(agent_dir)
+    return env
+
+
+def write_pi_models(agent_dir, *, agent_id, group, context_window=None):
+    model = {"id": "local", "name": "Imperium"}
+    if context_window:
+        model["contextWindow"] = int(context_window)
+    headers = {"x-agent-id": agent_id}
+    if group:
+        headers["x-parallel-group"] = group
+    payload = {
+        "providers": {
+            "imperium": {
+                "baseUrl": pi_base_url(),
+                "api": "openai-completions",
+                "apiKey": "${ROUTER_API_KEY:-local}",
+                "headers": headers,
+                "models": [model],
+            }
+        }
+    }
+    path = Path(agent_dir) / "models.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return payload
 
 
 class FanoutError(Exception):
@@ -424,9 +505,9 @@ def _pi_prefix():
     return ["pi"]
 
 
-def run_fanout(group, pages, *, tools=PI_TOOLS, brief_dir=None, sys_file=None, ttl=3600,
-               jobs_root=None, reserve=None, release=None, spawn=None):
-    """Reserve B(N), run one isolated Pi per page, record outcomes, then release."""
+def run_fanout(group, pages, *, tools=PI_TOOLS, brief_dir=None, sys_file=None, ttl=None,
+               jobs_root=None, reserve=None, release=None, spawn=None, refresh_s=None):
+    """Reserve B(N), run isolated Pi pages concurrently, record outcomes, then release."""
     if not _MEMBER_NAME.fullmatch(group or ""):
         raise FanoutError("invalid_group")
     members = []
@@ -438,22 +519,37 @@ def run_fanout(group, pages, *, tools=PI_TOOLS, brief_dir=None, sys_file=None, t
             members.append(name)
     if not members:
         raise FanoutError("pages_required")
+    ttl = fanout_ttl(FANOUT_TTL_S if ttl is None else ttl)
     reserve = reserve or _default_reserve
     release = release or _default_release
     spawn = spawn or _default_spawn
     root = Path(jobs_root) if jobs_root else jobs_dir() / "fanout" / group
     reserved = False
     released = []
+    stop_refresh = threading.Event()
+    refresher = None
     try:
         payload = reserve(group, members, ttl)
         reserved = True
         budget = payload.get("context_budget") if isinstance(payload, dict) else None
         if not isinstance(budget, int) or budget <= 0:
             raise FanoutError("context_budget_unavailable")
+        interval = refresh_s if refresh_s is not None else min(300, max(30, ttl // 4))
+
+        def _refresh():
+            while not stop_refresh.wait(interval):
+                try:
+                    reserve(group, members, ttl)
+                except Exception:
+                    return
+
+        if interval and interval > 0:
+            refresher = threading.Thread(target=_refresh, daemon=True)
+            refresher.start()
         sys_text = Path(sys_file).read_text(encoding="utf-8") if sys_file else "Work only inside the attached brief.\n"
         brief_root = Path(brief_dir) if brief_dir else None
         scribe_sink.init_work_page(group, group, "Pi fanout", [], members)
-        workers = []
+        jobs = []
         for member in members:
             agent_dir = root / member
             agent_dir.mkdir(parents=True, exist_ok=True)
@@ -463,44 +559,66 @@ def run_fanout(group, pages, *, tools=PI_TOOLS, brief_dir=None, sys_file=None, t
             sys_path = agent_dir / "sys.md"
             brief_path.write_text(brief, encoding="utf-8")
             sys_path.write_text(sys_text, encoding="utf-8")
-            models = {
-                "providers": {
-                    "imperium": {
-                        "baseUrl": PI_BASE_URL,
-                        "api": "openai-completions",
-                        "headers": {"x-agent-id": f"pi-{member}", "x-parallel-group": group},
-                        "models": [{"id": "local", "name": "Imperium", "contextWindow": budget}],
-                    }
-                }
-            }
-            (agent_dir / "models.json").write_text(json.dumps(models, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            argv = [*_pi_prefix(), "-p", "--no-session", "-ne", "--tools", tools, "--append-system-prompt", str(sys_path), "@" + str(brief_path)]
-            env = os.environ.copy()
-            env["PI_CODING_AGENT_DIR"] = str(agent_dir)
+            personal, secrets = scan(brief + "\n" + sys_text)
+            allowed, reasons, _over = gate(brief_path, personal, secrets, False)
+            # Fanout is the local path. scan and gate still run: a cloud executor
+            # is never selected, and a blocked cloud verdict stays on this Pi.
+            if not allowed and (secrets or personal):
+                reasons = list(reasons) + ["route:pi_local_only"]
+            write_pi_models(
+                agent_dir, agent_id=f"pi-{member}", group=group, context_window=budget,
+            )
+            argv = [
+                *_pi_prefix(), "--provider", "imperium", "--model", "local",
+                "-p", "--no-session", "-ne", "--tools", tools,
+                "--append-system-prompt", str(sys_path), "@" + str(brief_path),
+            ]
+            jobs.append({
+                "member": member, "agent_dir": agent_dir, "skip": False,
+                "reasons": reasons, "cloud_allowed": allowed,
+                "argv": argv, "env": pi_worker_env(os.environ, agent_dir), "cwd": str(agent_dir),
+            })
+
+        def _run_one(job):
+            if job["skip"]:
+                return job["code"], job["output"]
             try:
-                code, output = spawn(argv, env, str(agent_dir))
+                return spawn(job["argv"], job["env"], job["cwd"])
             except Exception:
-                code, output = 127, "worker did not start"
-            status = "done" if code == 0 else "failed"
+                return 127, "worker did not start"
+
+        with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as pool:
+            finished = list(pool.map(_run_one, jobs))
+        workers = []
+        for job, (code, output) in zip(jobs, finished):
+            if job["skip"]:
+                status = "blocked"
+            else:
+                status = "done" if code == 0 else "failed"
             summary = redact(output or "")[:300] or status
             try:
                 rec = scribe_sink.record_worker_outcome(
-                    group, member, "pi", status, summary, [f"page {member}"],
+                    group, job["member"], "pi", status, summary, [f"page {job['member']}"],
                     blockers="" if status == "done" else summary,
                 )
                 pnp_ok = bool(rec["ok"])
             except Exception:
                 pnp_ok = False
             workers.append({
-                "member": member, "status": status, "exit_code": code,
-                "pnp_ok": pnp_ok, "agent_dir": str(agent_dir),
+                "member": job["member"], "status": status, "exit_code": code,
+                "pnp_ok": pnp_ok, "agent_dir": str(job["agent_dir"]),
+                "reason_codes": job.get("reasons") or [],
+                "cloud_allowed": job.get("cloud_allowed", False),
             })
         return {
             "ok": all(item["status"] == "done" and item["pnp_ok"] for item in workers),
             "group": group, "context_budget": budget, "n_eff": payload.get("n_eff"),
-            "workers": workers, "released": released,
+            "ttl_seconds": ttl, "workers": workers, "released": released,
         }
     finally:
+        stop_refresh.set()
+        if refresher is not None:
+            refresher.join(timeout=1)
         if reserved:
             for member in members:
                 try:
@@ -552,7 +670,7 @@ def build_parser():
     fp.add_argument("--tools", default=PI_TOOLS)
     fp.add_argument("--brief-dir")
     fp.add_argument("--sys-file")
-    fp.add_argument("--ttl", type=int, default=3600)
+    fp.add_argument("--ttl", type=int, default=FANOUT_TTL_S)
     return p
 
 

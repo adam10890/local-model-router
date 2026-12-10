@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
+import threading
+import time
 from pathlib import Path
 
 from starlette.testclient import TestClient
@@ -212,14 +215,17 @@ def test_hermes_sync_restarts_once_only_when_pool_changes_and_command_is_set(tmp
     inflight["n"] = 0
     changed = sync.on_pool_size(2000)
     assert changed["triggered"] is True
-    assert changed["attempts"] == 1
-    assert changed["healthy"] is False
-    assert changed["config_edited"] is False
+    assert changed["scheduled"] is True
+    sync.wait()
+    assert sync.last["attempts"] == 1
+    assert sync.last["healthy"] is False
+    assert sync.last["config_edited"] is False
     assert runs == [["hermes", "gateway", "restart"]]
     sentinel = tmp_path / "config.yaml"
     sentinel.write_text("model: local\n", encoding="utf-8")
     before = sentinel.read_text(encoding="utf-8")
     sync.on_pool_size(3000)
+    sync.wait()
     assert sentinel.read_text(encoding="utf-8") == before
     assert len(runs) == 2
 
@@ -317,6 +323,33 @@ def test_geometry_does_not_invent_a_context_cap_or_per_slot_split():
     )
     assert unified.configured_ctx_pool == 131072
     assert unified.per_slot_ctx_cap == 131072
+    live = extract_slot_geometry(
+        {
+            "id": "slot",
+            "n_ctx": POOL,
+            "parallel_slots": 3,
+            "gpu_layers": 0,
+            "extra_args": ["--kv-unified"],
+        }
+    )
+    assert live.configured_ctx_pool == POOL
+    assert live.per_slot_ctx_cap == POOL
+    divided = extract_slot_geometry(
+        {"id": "slot", "context_size": 131072, "parallel_slots": 4, "gpu_layers": 0}
+    )
+    assert divided.kv_unified is False
+    assert divided.per_slot_ctx_cap == 131072 // 4
+    fitted = extract_slot_geometry(
+        {
+            "id": "slot",
+            "fit": True,
+            "fit_target_mib": 1024,
+            "vram_budget_bytes": 8 * 1024**3,
+            "gpu_layers": -1,
+            "extra_args": ["--kv-unified"],
+        }
+    )
+    assert fitted.configured_ctx_pool > 0
 
 
 def test_planner_has_no_fixed_ceiling_or_legacy_env_alias():
@@ -339,7 +372,6 @@ def test_obsolete_fixed_context_caps_are_deleted():
         ROOT / "local_model_router/helpers/compute_calculator.py": (
             "or 32768",
             "--kv-unified-per-slot",
-            "ctx_pool // parallel",
         ),
         ROOT / "local_model_router/helpers/context_planner.py": (
             "262144",
@@ -393,12 +425,16 @@ def test_fanout_reserves_isolates_records_and_releases(tmp_path, monkeypatch):
         assert provider["headers"]["x-parallel-group"] == "job"
         assert provider["headers"]["x-agent-id"].startswith("pi-")
         assert provider["models"][0]["contextWindow"] == 332049
+        assert provider["apiKey"] == "${ROUTER_API_KEY:-local}"
         assert "not-a-real-token" not in json.dumps(models)
+        assert "OPENAI_API_KEY" not in env
+        assert argv[argv.index("--provider") + 1] == "imperium"
+        assert argv[argv.index("--model") + 1] == "local"
         assert "lmm-coding" not in argv
-        assert "utility" not in argv
         assert "--no-session" in argv and "-ne" in argv and "--tools" in argv
         return 0, "ok"
 
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-cloud-should-not-pass")
     result = worker_dispatch.run_fanout(
         "job",
         ["a", "b"],
@@ -406,8 +442,10 @@ def test_fanout_reserves_isolates_records_and_releases(tmp_path, monkeypatch):
         reserve=reserve,
         release=release,
         spawn=spawn,
+        refresh_s=0,
     )
-    assert calls["reserve"] == [("job", ["a", "b"], 3600)]
+    assert calls["reserve"] == [("job", ["a", "b"], worker_dispatch.FANOUT_TTL_S)]
+    assert calls["reserve"][0][2] > worker_dispatch.TIMEOUT_S
     assert calls["release"] == [("job", "a"), ("job", "b")]
     assert len({item[1] for item in calls["spawn"]}) == 2
     assert result["ok"] is True
@@ -439,7 +477,104 @@ def test_fanout_releases_when_setup_fails(tmp_path, monkeypatch):
             reserve=reserve,
             release=release,
             spawn=lambda *_args: (0, "ok"),
+            refresh_s=0,
         )
     except Exception:
         pass
     assert released == ["a"]
+
+
+def test_fanout_pages_overlap_and_secrets_stay_on_local_pi(tmp_path, monkeypatch):
+    state = tmp_path / "pnp.json"
+    monkeypatch.setenv("PNP_CMD", json.dumps([sys.executable, str(FAKE_PNP)]))
+    monkeypatch.setenv("FAKE_PNP_STATE", str(state))
+    monkeypatch.setenv("IMPERIUM_URL", "http://127.0.0.1:9100")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-cloud")
+    briefs = tmp_path / "briefs"
+    briefs.mkdir()
+    (briefs / "a.md").write_text("Page: a\n", encoding="utf-8")
+    (briefs / "b.md").write_text("Page: b\n", encoding="utf-8")
+    overlap = {"active": 0, "max": 0}
+    lock = threading.Lock()
+
+    def spawn(argv, env, cwd):
+        assert "OPENAI_API_KEY" not in env
+        models = json.loads((Path(cwd) / "models.json").read_text(encoding="utf-8"))
+        assert models["providers"]["imperium"]["baseUrl"] == "http://127.0.0.1:9100/harnesses/pi/v1"
+        assert argv[argv.index("--provider") + 1] == "imperium"
+        with lock:
+            overlap["active"] += 1
+            overlap["max"] = max(overlap["max"], overlap["active"])
+        time.sleep(0.2)
+        with lock:
+            overlap["active"] -= 1
+        return 0, "ok"
+
+    result = worker_dispatch.run_fanout(
+        "pair",
+        ["a", "b"],
+        brief_dir=briefs,
+        jobs_root=tmp_path / "jobs",
+        reserve=lambda *_args: {"context_budget": 1000, "n_eff": 2},
+        release=lambda *_args: None,
+        spawn=spawn,
+        refresh_s=0,
+    )
+    assert overlap["max"] >= 2
+    assert all(item["reason_codes"] for item in result["workers"])
+    assert all(item["cloud_allowed"] is False for item in result["workers"])
+
+    (briefs / "b.md").write_text(
+        "Call the API with key sk-TESTTOKEN0123456789\n", encoding="utf-8"
+    )
+    secret = worker_dispatch.run_fanout(
+        "secretjob",
+        ["b"],
+        brief_dir=briefs,
+        jobs_root=tmp_path / "jobs-secret",
+        reserve=lambda *_args: {"context_budget": 1000, "n_eff": 1},
+        release=lambda *_args: None,
+        spawn=spawn,
+        refresh_s=0,
+    )
+    assert secret["workers"][0]["status"] == "done"
+    assert any("secret_pattern" in code for code in secret["workers"][0]["reason_codes"])
+    assert "route:pi_local_only" in secret["workers"][0]["reason_codes"]
+
+
+def test_launch_pi_argv_pins_the_local_provider():
+    argv = worker_dispatch.base_argv("pi", "opus")
+    assert argv[argv.index("--provider") + 1] == "imperium"
+    assert argv[argv.index("--model") + 1] == "local"
+
+
+def test_hermes_sync_returns_before_the_restart_finishes():
+    sync = HermesSync(
+        HermesSyncConfig(restart_command=("restart",), drain_notice_seconds=0),
+        inflight=lambda _scope: 0,
+        run=lambda _command: time.sleep(0.4),
+        health=lambda _url: True,
+        sleep=lambda _seconds: None,
+        clock=lambda: 0.0,
+    )
+    assert sync.on_pool_size(1000)["reason"] == "initial"
+
+    async def _call():
+        started = time.monotonic()
+        result = sync.on_pool_size(2000)
+        elapsed = time.monotonic() - started
+        assert result["scheduled"] is True
+        assert elapsed < 0.2
+        await asyncio.wait_for(sync._task, timeout=2)
+        assert sync.last["healthy"] is True
+
+    asyncio.run(_call())
+
+
+def test_open_requests_without_hermes_agent_id_still_count(tmp_path):
+    from local_model_router.service.fleet_manager import AgentIdentity
+
+    store = FleetStore(str(tmp_path / "fleet.sqlite3"))
+    store.create_request(AgentIdentity(agent_id="anonymous"))
+    assert store.open_request_count("hermes") == 0
+    assert store.open_request_count_all() == 1
