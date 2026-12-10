@@ -29,7 +29,6 @@ from local_model_router.helpers.context_planner import (
 VALID_PRIORITIES = {"low", "normal", "high"}
 _PRIORITY_RANK = {"low": 0, "normal": 1, "high": 2}
 _STATE_DB_ENV = "A0_FLEET_STATE_DB"
-_MAX_ACTIVE_ENV = "A0_FLEET_MAX_ACTIVE"
 _MAX_QUEUE_ENV = "A0_FLEET_MAX_QUEUE"
 
 
@@ -647,20 +646,20 @@ class FleetStore:
 class FleetQueue:
     """Bounded async admission controller.
 
-    It limits concurrent upstream requests and caps waiting requests. High
-    priority requests move ahead of lower priority waiters, but running work is
-    never preempted.
+    ``max_active`` is an explicit concurrency ceiling. ``None`` means the queue
+    does not invent one: live slot capacity sets it. High priority requests
+    move ahead of lower priority waiters, but running work is never preempted.
     """
 
     def __init__(self, max_active: Optional[int] = None, max_queue: Optional[int] = None) -> None:
-        self.max_active = max_active if max_active is not None else _int_from_env(_MAX_ACTIVE_ENV, 1, minimum=1)
+        self.max_active = max_active
         self.max_queue = max_queue if max_queue is not None else _int_from_env(_MAX_QUEUE_ENV, 32, minimum=0)
         self._active = 0
         self._sequence = 0
         self._waiters: list[tuple[int, int, asyncio.Future[None], float]] = []
         self._lock = asyncio.Lock()
 
-    def snapshot(self) -> Dict[str, int]:
+    def snapshot(self) -> Dict[str, Any]:
         return {
             "active": self._active,
             "queued": len(self._waiters),
@@ -672,7 +671,7 @@ class FleetQueue:
         priority = normalize_priority(priority)
         started = _now()
         async with self._lock:
-            if self._active < self.max_active and not self._waiters:
+            if self._has_room_locked() and not self._waiters:
                 self._active += 1
                 return Admission(queued_ms=0, queue_depth_at_admit=0, active_at_admit=self._active)
 
@@ -707,6 +706,15 @@ class FleetQueue:
                         self._release_locked()
             raise
 
+    def _has_room_locked(self) -> bool:
+        return self.max_active is None or self._active < self.max_active
+
+    async def apply_max_active(self, max_active: Optional[int]) -> None:
+        """Replace the concurrency ceiling from a live slot reading and wake waiters."""
+        async with self._lock:
+            self.max_active = None if max_active is None else max(0, int(max_active))
+            self._grant_waiters_locked()
+
     async def release(self) -> None:
         async with self._lock:
             self._release_locked()
@@ -714,20 +722,69 @@ class FleetQueue:
     def _release_locked(self) -> None:
         if self._active > 0:
             self._active -= 1
-        while self._waiters:
+        self._grant_waiters_locked()
+
+    def _grant_waiters_locked(self) -> None:
+        while self._waiters and self._has_room_locked():
             _rank, _seq, future, _started = self._waiters.pop(0)
             if future.cancelled():
                 continue
             self._active += 1
             future.set_result(None)
-            break
+
+
+class SlotQueues:
+    """One local admission queue per slot. The ceiling comes from live capacity."""
+
+    def __init__(self, max_queue: int) -> None:
+        self.max_queue = max_queue
+        self._queues: Dict[str, FleetQueue] = {}
+
+    def queue_for(self, slot_id: str) -> FleetQueue:
+        key = f"local:{slot_id}"
+        queue = self._queues.get(key)
+        if queue is None:
+            queue = FleetQueue(max_active=None, max_queue=self.max_queue)
+            self._queues[key] = queue
+        return queue
+
+    def items(self) -> list[tuple[str, FleetQueue]]:
+        return list(self._queues.items())
+
+
+class LocalLane:
+    """Status aggregate for per-slot local queues. Requests acquire the slot queue."""
+
+    def __init__(self, slots: SlotQueues, max_queue: int) -> None:
+        self.slots = slots
+        self.max_queue = max_queue
+
+    def snapshot(self) -> Dict[str, Any]:
+        active = 0
+        queued = 0
+        limits: list[Optional[int]] = []
+        for _name, queue in self.slots.items():
+            snap = queue.snapshot()
+            active += int(snap["active"])
+            queued += int(snap["queued"])
+            limits.append(snap["max_active"])
+        if not limits or any(limit is None for limit in limits):
+            max_active: Optional[int] = None
+        else:
+            max_active = sum(int(limit) for limit in limits if limit is not None)
+        return {
+            "active": active,
+            "queued": queued,
+            "max_active": max_active,
+            "max_queue": self.max_queue,
+        }
 
 
 def fleet_config_from_env() -> Dict[str, Any]:
     return {
         "state_db": os.environ.get(_STATE_DB_ENV, "").strip() or _default_db_path(),
-        "max_active": _int_from_env(_MAX_ACTIVE_ENV, 1, minimum=1),
         "max_queue": _int_from_env(_MAX_QUEUE_ENV, 32, minimum=0),
+        "local_admission": "per_slot_live_capacity",
         "effective_ctx_ratio": effective_ratio_for_role("chat"),
         "vram_safety_margin_gb": vram_safety_margin_gb(),
         "docker_socket_enabled": False,

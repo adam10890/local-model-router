@@ -6,6 +6,11 @@ All notable changes to this project are documented here.
 
 ### Added
 
+- Live capacity admission (Proposed ADR-0025). A background poller reads each
+  llama-server's `/props` and `/slots`, and `GET /fleet/capacity` reports the
+  snapshot, KV budget, EWMA, VRAM alarms, and reason counts. Local work is
+  queued per slot. The three explainable lanes are `capacity:parallel`,
+  `capacity:cpu_overflow`, and `capacity:swap`. Package version `0.21.0`.
 - Hermes GPU profiles carry optional `reasoning_default` (`off` / `low` /
   `medium` / `high`, default `off`) and `reasoning_efforts`. The built-in map
   sends llama.cpp `chat_template_kwargs.enable_thinking` plus a thinking
@@ -31,6 +36,9 @@ All notable changes to this project are documented here.
 
 ### Changed
 
+- The fixed local concurrency cap is removed. Per-slot queues take their
+  ceiling from live `total_slots`. `scribe` and declared upstream lanes keep
+  their own bounds. An unreachable probe does not block the request path.
 - The committed `pi` harness now pins `slot_chat` instead of `utility_cpu`.
 - Managed Windows `llama.cpp` runtime pin updated to `b12359`, the rolling binary
   build corresponding to upstream `llama.cpp` `v1.0.0` (CUDA 12.4 assets, driver

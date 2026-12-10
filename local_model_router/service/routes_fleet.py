@@ -89,6 +89,30 @@ async def health_slots(ctx: RouterContext, request: Request) -> JSONResponse:
     return JSONResponse(results)
 
 
+def _slot_queue_rows(ctx: RouterContext) -> Dict[str, Any]:
+    slots = getattr(ctx, "slot_queues", None)
+    if slots is None:
+        return {}
+    return {
+        name: {"mode": "bounded", **queue.snapshot()}
+        for name, queue in slots.items()
+        if name not in {"local", "local:scribe"}
+    }
+
+
+async def fleet_capacity(ctx: RouterContext, request: Request) -> JSONResponse:
+    """Live capacity snapshot and admission-reason counts. No prompt bodies."""
+    if ctx.capacity is None:
+        return JSONResponse({"ok": False, "slots": {}, "reasons": {}, "queues": {}})
+    payload = ctx.capacity.snapshot()
+    payload["queues"] = {
+        **payload.get("queues", {}),
+        "local": {"mode": "bounded", **ctx.queue.snapshot()},
+        "local:scribe": {"mode": "bounded", **ctx.admission_queues["local:scribe"].snapshot()},
+    }
+    return JSONResponse(payload)
+
+
 async def fleet_status(ctx: RouterContext, request: Request) -> JSONResponse:
     slots = ctx.observer.get_slots()
     snapshot = slots_model_snapshot(slots)
@@ -131,6 +155,7 @@ async def fleet_status(ctx: RouterContext, request: Request) -> JSONResponse:
             "queue": ctx.queue.snapshot(),
             "queues": {
                 "local": {"mode": "bounded", **ctx.queue.snapshot()},
+                **_slot_queue_rows(ctx),
                 "local:scribe": {"mode": "bounded", **ctx.admission_queues["local:scribe"].snapshot()},
                 **{
                     f"upstream:{upstream.name}": (
@@ -1118,6 +1143,7 @@ def build_fleet_routes(ctx: RouterContext) -> list[Route]:
         Route("/routing/preview", ctx.protected(ctx.bind(routing_preview))),
         Route("/health/slots", ctx.protected(ctx.bind(health_slots))),
         Route("/fleet/status", ctx.protected(ctx.bind(fleet_status))),
+        Route("/fleet/capacity", ctx.protected(ctx.bind(fleet_capacity))),
         Route("/fleet/workload-events", ctx.protected(ctx.bind(fleet_workload_event)), methods=["POST"]),
         Route("/fleet/mode", ctx.protected(ctx.bind(fleet_mode_get))),
         Route("/fleet/mode", ctx.protected(control_gated(ctx, ctx.bind(fleet_mode_set))), methods=["POST"]),

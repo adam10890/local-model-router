@@ -1,0 +1,53 @@
+# 0025. Live capacity admission replaces the fixed local cap
+
+Date: 2026-12-10
+
+## Status
+
+Proposed
+
+## Context
+
+Local admission used one process-wide concurrency ceiling read from the environment at startup. That number was not the llama-server slot count, the KV pool, or a measured decode rate, so a free slot could sit idle while a second request waited, and a full KV pool could still accept work. ADR-0015 keeps a single GPU GGUF and swaps by replacing that process. ADR-0006 prefers a correct answer over a faster weak one. ADR-0017 keeps Imperium on inference routing and admission: it does not store tasks or agent execution state. `GOALS.md` G3 requires an explicit reason for every capacity choice.
+
+The choice is reversible until callers depend on `GET /fleet/capacity`. Putting the ceiling back in the environment would be a new decision.
+
+## Decision
+
+We will admit local work from the live llama-server reading, and we will delete `A0_FLEET_MAX_ACTIVE`.
+
+A background poller, off the request path, reads `/props` (`total_slots`, `n_ctx`, `model_path`, `is_sleeping`) and `/slots` (active and decoding counts). It also runs the existing `query_gpus` check for VRAM inconsistency and sleep-residual alarms. Timeouts, unreachable servers, and malformed bodies are recorded and do not block a request. Until the first successful probe, a slot queue does not invent a ceiling.
+
+`can_admit_parallel` admits another request on the loaded GPU model only when all of these hold:
+
+1. Active count `k` is below live `total_slots` `S`, and the model is not sleeping.
+2. Unified KV budget `P - U - M` covers `prompt_uncached + out_est`, with `M = max(5% * P, 4096)`. `P` is `n_ctx` from `/props`. `U` is the sum of tokens booked for admitted requests.
+3. Decode rate `r(k+1)` is at least the incoming class floor and at least the floor of every running request.
+4. `TTFT = prompt_uncached / pp(k+1)` is within the class SLA.
+
+Class defaults: `high` is 40 tok/s and 4s TTFT, `normal` is 20 tok/s and 10s TTFT, `low` has no floor. Missing measurements fail a check that has a floor. `low` with no running floor does not.
+
+`choose_lane` is pure and sees only compute facts (token counts, class, role, pin, capabilities, timing). It does not read or write task or agent state.
+
+- `scribe` stays on `local:scribe`.
+- Parallel (`capacity:parallel`) when the loaded model can admit the request.
+- CPU overflow (`capacity:cpu_overflow`) only when parallel fails, the harness is not pinned, the role is not chat (ADR-0006), and the request is `priority=low` or `role=utility`. The CPU lane must fit in `0.7 * n_ctx_cpu`, must support requested tools and JSON mode, must not be asked for vision, and must satisfy `T_cpu + margin < T_gpu`.
+- GPU swap (`capacity:swap`) only when a different GPU profile is required (ADR-0015). It requires `T_swap_ewma + T_drain + T_run_new < T_wait_cur + T_run_alt` and obeys `T_hold = max(5 * T_swap_ewma, 300s)`. A pinned harness never moves to CPU. The existing watcher still performs the process replacement.
+
+Per-slot queues replace the single local ceiling. `GET /fleet/capacity` publishes the snapshot and the reason counts.
+
+Rejected: keeping the environment cap as a fallback when `/props` is down, because an arbitrary ceiling would again hide the live server. Rejected: storing the decision on a task or agent record, because ADR-0017 keeps that state with the executor.
+
+## Consequences
+
+Positive: a slot can run as many requests as the live server and the KV, rate, and TTFT checks allow. Every divert is a named reason. Scribe and pinned harnesses keep their guarantees.
+
+Negative: until the first successful probe the slot queue has no concurrency ceiling, so a burst can over-admit for that window. Two requests can both pass the KV check before either books its tokens. A swap decision refuses the loaded model with `503` and does not itself replace the process. Interactive chat stays on the GPU model even when a CPU lane would be faster.
+
+Neutral / follow-up: confirm with `tests/test_capacity_admission.py` and `python tools/adr.py lint`. Review trigger: a second GPU slot that needs its own KV pool, or a measured floor that should replace the class defaults.
+
+## Change History
+
+| Version | Date | Author | Change |
+|---|---|---|---|
+| 0.1 | 2026-12-10 | agent | Initial proposal |

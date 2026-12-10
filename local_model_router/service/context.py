@@ -747,6 +747,9 @@ class RouterContext:
     triggers: HarnessTriggerController = field(
         default_factory=lambda: HarnessTriggerController(TriggerPolicy())
     )
+    capacity: Any = None
+    slot_queues: Any = None
+    local_queue_explicit: bool = False
 
     def bind(
         self,

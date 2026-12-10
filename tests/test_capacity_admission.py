@@ -1,0 +1,597 @@
+"""Hermetic tests for live capacity admission. No GPU and no network."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from starlette.testclient import TestClient
+
+from local_model_router.helpers.compute_monitor import GPUStats
+from local_model_router.service.capacity import (
+    REASON_CODES,
+    REASON_CPU,
+    REASON_PARALLEL,
+    REASON_SWAP,
+    CapacityMonitor,
+    CapacityRequest,
+    CapacityView,
+    Ewma,
+    can_admit_parallel,
+    choose_lane,
+    kv_margin,
+    parse_props,
+    parse_slot_census,
+    swap_hold_seconds,
+)
+from local_model_router.service.fleet_manager import FleetQueue, SlotQueues
+
+ROOT = Path(__file__).resolve().parents[1]
+REMOVED_CAP = "A0_FLEET_" + "MAX_ACTIVE"
+
+
+def _view(**overrides) -> CapacityView:
+    base = dict(
+        total_slots=4,
+        active=0,
+        pool_tokens=100_000,
+        used_tokens=0,
+        decode_tok_s={1: 80.0},
+        prefill_tok_s={1: 4_000.0},
+        n_ctx_cpu=10_000,
+        cpu_supports_tools=True,
+        cpu_supports_json=True,
+        cpu_queue_s=0.1,
+        cpu_service_s=0.2,
+        cpu_margin_s=1.0,
+        now=1_000.0,
+        slot_id="slot_chat",
+    )
+    base.update(overrides)
+    return CapacityView(**base)
+
+
+def _req(**overrides) -> CapacityRequest:
+    base = dict(
+        prompt_uncached=100,
+        out_est=20,
+        priority="normal",
+        role="chat",
+        slot_id="slot_chat",
+    )
+    base.update(overrides)
+    return CapacityRequest(**base)
+
+
+def test_kv_margin_is_five_percent_or_4096():
+    assert kv_margin(200_000) == 10_000
+    assert kv_margin(100_000) == 5_000
+    assert kv_margin(80_000) == 4_096
+    assert kv_margin(10_000) == 4_096
+
+
+def test_can_admit_parallel_enforces_each_gate():
+    assert can_admit_parallel(_req(), _view())[0] is True
+
+    ok, failures = can_admit_parallel(_req(), _view(active=4))
+    assert ok is False and "slot_ceiling" in failures
+
+    ok, failures = can_admit_parallel(_req(), _view(total_slots=None))
+    assert "slot_ceiling" in failures
+
+    ok, failures = can_admit_parallel(_req(), _view(is_sleeping=True))
+    assert "sleeping" in failures
+
+    # P=100_000, M=5_000, U=90_000, need=6_000 -> free 5_000.
+    tight = _view(used_tokens=90_000)
+    ok, failures = can_admit_parallel(_req(prompt_uncached=4_000, out_est=2_000), tight)
+    assert "kv_budget" in failures
+
+    room = _view(prefill_tok_s={1: 100_000.0})
+    assert (
+        can_admit_parallel(_req(prompt_uncached=80_000, out_est=10_000), room)[0]
+        is True
+    )
+
+    # 5% of 80_000 is 4_000, so the floor 4_096 is the margin.
+    small_pool = _view(pool_tokens=80_000, used_tokens=70_000)
+    ok, failures = can_admit_parallel(
+        _req(prompt_uncached=5_000, out_est=1_000), small_pool
+    )
+    assert "kv_budget" in failures
+
+    slow = _view(decode_tok_s={1: 30.0})
+    ok, failures = can_admit_parallel(_req(priority="high"), slow)
+    assert "decode_floor" in failures
+    assert (
+        can_admit_parallel(_req(priority="normal"), _view(decode_tok_s={1: 20.0}))[0]
+        is True
+    )
+    assert can_admit_parallel(_req(priority="low"), _view(decode_tok_s={}))[0] is True
+
+    running = _view(
+        decode_tok_s={2: 30.0},
+        active=1,
+        prefill_tok_s={2: 4_000.0},
+        running_floors=(40.0,),
+    )
+    ok, failures = can_admit_parallel(_req(priority="low"), running)
+    assert "decode_floor" in failures
+
+    high_ttft = _view(prefill_tok_s={1: 1_000.0})
+    ok, failures = can_admit_parallel(
+        _req(priority="high", prompt_uncached=8_000), high_ttft
+    )
+    assert "ttft" in failures
+    assert (
+        can_admit_parallel(_req(priority="normal", prompt_uncached=8_000), high_ttft)[0]
+        is True
+    )
+    assert (
+        can_admit_parallel(
+            _req(priority="low", prompt_uncached=8_000), _view(prefill_tok_s={})
+        )[0]
+        is True
+    )
+    assert (
+        can_admit_parallel(
+            _req(priority="high", prompt_uncached=0), _view(prefill_tok_s={})
+        )[0]
+        is True
+    )
+
+
+def test_ewma_seeds_then_smooths_and_keys_by_concurrency():
+    tracker = Ewma(alpha=0.2)
+    assert tracker.update(10) == 10
+    assert tracker.update(20) == 12
+
+    monitor = _monitor([])
+    assert monitor.observe_decode(1, 40) == 40
+    assert monitor.observe_decode(2, 10) == 10
+    assert monitor.observe_decode(1, 50) == 42
+    assert monitor.decode.get(2) == 10
+    assert monitor.observe_prefill(1, 1000) == 1000
+    assert monitor.observe_swap(40, at=10) == 40
+    assert monitor.last_swap_at == 10
+    assert monitor.observe_swap(60, at=20) == 44
+    monitor.observe_cpu(queue_s=1, service_s=2)
+    assert monitor.cpu_queue.value == 1
+    assert monitor.cpu_service.value == 2
+    hold = monitor.hold(30, "high")
+    assert monitor.used_tokens == 30
+    assert monitor.running_floors == (40.0,)
+    monitor.release(hold)
+    assert monitor.used_tokens == 0
+    assert monitor.running_floors == ()
+
+
+def test_poller_parses_live_props_and_survives_bad_probes():
+    seen = {}
+
+    async def fetch(url, timeout):
+        seen["timeout"] = timeout
+        if url.endswith("/props"):
+            return {
+                "total_slots": 3,
+                "model_path": "model.gguf",
+                "is_sleeping": False,
+                "default_generation_settings": {"n_ctx": 8192},
+                "prompt": "do not keep",
+            }
+        return [
+            {
+                "id": 0,
+                "is_processing": True,
+                "state": "generating",
+                "prompt": "secret text",
+            },
+            {"id": 1, "is_processing": False, "state": 0},
+        ]
+
+    slots = [
+        {
+            "id": "slot_chat",
+            "role": "chat",
+            "enabled": True,
+            "base_url": "http://127.0.0.1:8080/v1",
+            "context_size": 8192,
+        },
+        {
+            "id": "utility_cpu",
+            "role": "utility",
+            "enabled": True,
+            "base_url": "http://127.0.0.1:8089/v1",
+            "supports_tools": True,
+            "supports_json_mode": True,
+            "context_size": 4096,
+        },
+    ]
+    monitor = _monitor(
+        slots, fetch, gpus=lambda: (GPUStats(0, "gpu", 1000, 100, 900, 1.0, 40.0),)
+    )
+    asyncio.run(monitor.poll_once())
+
+    chat = monitor._obs["slot_chat"]
+    assert chat.reachable is True
+    assert chat.total_slots == 3
+    assert chat.n_ctx == 8192
+    assert chat.active == 1
+    assert chat.decoding == 1
+    assert monitor.slot_queues.queue_for("slot_chat").max_active == 3
+    body = str(monitor.snapshot())
+    assert "secret text" not in body
+    assert "do not keep" not in body
+
+    async def boom(url, timeout):
+        raise TimeoutError("slow")
+
+    monitor._fetch = boom
+    asyncio.run(monitor.poll_once())
+    assert monitor._obs["slot_chat"].error == "unreachable"
+    assert monitor._poll_error == "unreachable"
+
+    async def malformed(url, timeout):
+        return "not-json"
+
+    monitor._fetch = malformed
+    asyncio.run(monitor.poll_once())
+    assert monitor._obs["slot_chat"].error == "malformed"
+
+    assert parse_props(["nope"]) is None
+    assert parse_slot_census({"slots": "nope"}) is None
+
+
+def test_poller_records_vram_alarms_without_raising():
+    async def fetch(url, timeout):
+        if url.endswith("/props"):
+            return {
+                "total_slots": 1,
+                "n_ctx": 2048,
+                "model_path": "m.gguf",
+                "is_sleeping": True,
+            }
+        return []
+
+    def broken():
+        raise OSError("nvidia-smi missing")
+
+    monitor = _monitor(
+        [
+            {
+                "id": "slot_chat",
+                "role": "chat",
+                "enabled": True,
+                "base_url": "http://127.0.0.1:9/v1",
+            }
+        ],
+        fetch,
+        gpus=broken,
+    )
+    asyncio.run(monitor.poll_once())
+    assert monitor.snapshot()["alarms"] == ["gpu_query_failed"]
+
+    monitor._gpu_query = lambda: (GPUStats(0, "gpu", 100, 150, -1, 1.0, None),)
+    asyncio.run(monitor.poll_once())
+    alarms = monitor.snapshot()["alarms"]
+    assert "vram_overcommit" in alarms
+    assert "vram_negative_free" in alarms
+    assert "vram_sleep_residual" in alarms
+
+
+def test_choose_lane_three_ways_and_the_guards():
+    parallel = choose_lane(_req(), _view())
+    assert (parallel.lane, parallel.reason, parallel.queue) == (
+        "parallel",
+        REASON_PARALLEL,
+        "local:slot_chat",
+    )
+
+    full = _view(active=4, total_slots=4)
+    assert choose_lane(_req(priority="low"), full).reason == "capacity:wait"
+    assert choose_lane(_req(role="chat", priority="low"), full).lane != "cpu_overflow"
+
+    cpu = choose_lane(
+        _req(
+            role="utility",
+            priority="high",
+            t_cpu_s=1,
+            t_gpu_s=5,
+            prompt_uncached=100,
+            out_est=20,
+        ),
+        full,
+    )
+    assert cpu.reason == REASON_CPU
+    assert cpu.queue == "local:utility_cpu"
+
+    low = choose_lane(
+        _req(role="embed", priority="low", t_cpu_s=1, t_gpu_s=5),
+        full,
+    )
+    assert low.reason == REASON_CPU
+
+    pinned = choose_lane(
+        _req(role="utility", priority="low", pinned=True, t_cpu_s=1, t_gpu_s=5),
+        full,
+    )
+    assert pinned.lane != "cpu_overflow"
+
+    assert (
+        choose_lane(
+            _req(role="utility", needs_vision=True, t_cpu_s=1, t_gpu_s=5), full
+        ).lane
+        != "cpu_overflow"
+    )
+    assert (
+        choose_lane(
+            _req(role="utility", needs_tools=True, t_cpu_s=1, t_gpu_s=5),
+            _view(active=4, total_slots=4, cpu_supports_tools=False),
+        ).lane
+        != "cpu_overflow"
+    )
+    assert (
+        choose_lane(
+            _req(role="utility", needs_json=True, t_cpu_s=1, t_gpu_s=5),
+            _view(active=4, total_slots=4, cpu_supports_json=False),
+        ).lane
+        != "cpu_overflow"
+    )
+    assert (
+        choose_lane(
+            _req(
+                role="utility", prompt_uncached=7_001, out_est=0, t_cpu_s=1, t_gpu_s=5
+            ),
+            full,
+        ).lane
+        != "cpu_overflow"
+    )
+    assert (
+        choose_lane(
+            _req(
+                role="utility", prompt_uncached=7_000, out_est=0, t_cpu_s=1, t_gpu_s=5
+            ),
+            full,
+        ).reason
+        == REASON_CPU
+    )
+    assert (
+        choose_lane(
+            _req(role="utility", t_cpu_s=4, t_gpu_s=5),
+            full,
+        ).lane
+        != "cpu_overflow"
+    )
+
+    scribe = choose_lane(_req(role="scribe"), _view())
+    assert scribe.queue == "local:scribe"
+    assert choose_lane(_req(harness_id="a0_scribe"), _view()).queue == "local:scribe"
+
+    swap_view = _view(
+        t_swap_s=10,
+        last_swap_at=None,
+    )
+    swap = choose_lane(
+        _req(
+            requires_other_gpu_profile=True,
+            role="utility",
+            priority="low",
+            t_drain_s=5,
+            t_run_new_s=5,
+            t_wait_cur_s=30,
+            t_run_alt_s=5,
+            t_cpu_s=1,
+            t_gpu_s=5,
+        ),
+        swap_view,
+    )
+    assert swap.reason == REASON_SWAP
+
+    held = choose_lane(
+        _req(
+            requires_other_gpu_profile=True,
+            t_drain_s=5,
+            t_run_new_s=5,
+            t_wait_cur_s=30,
+            t_run_alt_s=5,
+        ),
+        _view(t_swap_s=10, last_swap_at=800, now=1_000),
+    )
+    assert held.reason == "capacity:swap_held"
+    assert swap_hold_seconds(100) == 500
+    assert swap_hold_seconds(10) == 300
+    assert swap_hold_seconds(None) == 300
+    released = choose_lane(
+        _req(
+            requires_other_gpu_profile=True,
+            t_drain_s=5,
+            t_run_new_s=5,
+            t_wait_cur_s=30,
+            t_run_alt_s=5,
+        ),
+        _view(t_swap_s=10, last_swap_at=400, now=1_000),
+    )
+    assert released.reason == REASON_SWAP
+    assert (
+        choose_lane(
+            _req(
+                requires_other_gpu_profile=True,
+                t_drain_s=5,
+                t_run_new_s=5,
+                t_wait_cur_s=10,
+                t_run_alt_s=5,
+            ),
+            _view(t_swap_s=10),
+        ).reason
+        == "capacity:wait"
+    )
+
+
+def test_capacity_request_has_no_task_or_agent_state():
+    assert set(CapacityRequest.__dataclass_fields__) == {
+        "prompt_uncached",
+        "out_est",
+        "priority",
+        "role",
+        "pinned",
+        "harness_id",
+        "slot_id",
+        "needs_tools",
+        "needs_json",
+        "needs_vision",
+        "requires_other_gpu_profile",
+        "t_drain_s",
+        "t_run_new_s",
+        "t_wait_cur_s",
+        "t_run_alt_s",
+        "t_cpu_s",
+        "t_gpu_s",
+    }
+
+
+def test_per_slot_queues_follow_live_ceilings():
+    async def scenario():
+        queue = FleetQueue(max_active=1, max_queue=4)
+        await queue.acquire("normal")
+        waiter = asyncio.create_task(queue.acquire("high"))
+        await asyncio.sleep(0)
+        assert queue.snapshot()["queued"] == 1
+        await queue.apply_max_active(2)
+        await waiter
+        assert queue.snapshot()["active"] == 2
+        await queue.release()
+        await queue.release()
+
+        slots = SlotQueues(4)
+        chat = slots.queue_for("slot_chat")
+        cpu = slots.queue_for("utility_cpu")
+        await chat.apply_max_active(2)
+        await cpu.apply_max_active(1)
+        assert chat.max_active == 2
+        assert cpu.max_active == 1
+        assert set(dict(slots.items())) == {"local:slot_chat", "local:utility_cpu"}
+
+    asyncio.run(scenario())
+
+
+def test_pick_local_books_kv_and_refuses_without_hanging():
+    async def scenario():
+        monitor = _monitor([])
+        monitor.seed_slot(
+            "slot_chat",
+            total_slots=2,
+            n_ctx=100_000,
+            active=0,
+            role="chat",
+            model_path="m.gguf",
+        )
+        monitor.observe_decode(1, 80)
+        monitor.observe_prefill(1, 4_000)
+        pick = await monitor.pick_local(_req(priority="high"))
+        assert pick.decision.reason == REASON_PARALLEL
+        assert pick.hold_id is not None
+        assert monitor.used_tokens == 120
+        assert monitor.slot_queues.queue_for("slot_chat").snapshot()["max_active"] == 2
+        monitor.release(pick.hold_id)
+        await pick.queue.release()
+
+        monitor.seed_slot(
+            "slot_chat", total_slots=1, n_ctx=100_000, active=1, role="chat"
+        )
+        denied = await monitor.pick_local(_req(priority="low", role="chat"))
+        assert denied.deny_status == 429
+        assert denied.deny_code == "capacity:wait"
+        assert monitor.reasons[REASON_PARALLEL] == 1
+
+    asyncio.run(scenario())
+
+
+def test_fleet_capacity_endpoint_reports_snapshot_and_reasons(tmp_path, monkeypatch):
+    from local_model_router.helpers.llama_cpp_manager import BackendManager
+    from local_model_router.service.app import create_app
+    from local_model_router.service.fleet_manager import FleetStore
+
+    BackendManager._instance = None
+    cfg = tmp_path / "llama_cpp_servers.yaml"
+    cfg.write_text(
+        "active_slots:\n  - id: slot_chat\n    port: 8080\n    host: 127.0.0.1\n    role: chat\n    enabled: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "local_model_router.helpers.smart_router.health._aiohttp_probe",
+        lambda url, timeout: _async_ok(),
+    )
+    app = create_app(str(cfg), fleet_store=FleetStore(str(tmp_path / "fleet.sqlite3")))
+    with TestClient(app) as client:
+        monitor = app.state.context.capacity
+        monitor.seed_slot(
+            "slot_chat",
+            total_slots=4,
+            n_ctx=8192,
+            active=1,
+            role="chat",
+            model_path="model.gguf",
+        )
+        monitor.record(REASON_PARALLEL)
+        response = client.get("/fleet/capacity")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["slots"]["slot_chat"]["total_slots"] == 4
+        assert body["slots"]["slot_chat"]["pool_tokens"] == 8192
+        assert body["kv"]["margin_tokens"] == kv_margin(8192)
+        for code in REASON_CODES:
+            assert code in body["reasons"]
+        assert body["reasons"][REASON_PARALLEL] == 1
+        assert "local:scribe" in body["queues"]
+        assert "prompt" not in body
+    BackendManager._instance = None
+
+
+def test_removed_cap_is_gone_and_ignored(monkeypatch):
+    monkeypatch.setenv(REMOVED_CAP, "3")
+    assert FleetQueue().max_active is None
+    assert REMOVED_CAP not in FleetQueue.__init__.__code__.co_names
+
+    skip = {ROOT / "docs" / "adr" / "0025-live-capacity-admission.md"}
+    hits = []
+    for path in ROOT.rglob("*"):
+        if (
+            not path.is_file()
+            or path in skip
+            or ".git" in path.parts
+            or "__pycache__" in path.parts
+        ):
+            continue
+        if path.suffix not in {
+            ".py",
+            ".md",
+            ".yml",
+            ".yaml",
+            ".example",
+        } and path.name not in {
+            "docker-compose.yml",
+            ".env.example",
+        }:
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if REMOVED_CAP in text:
+            hits.append(str(path.relative_to(ROOT)))
+    assert hits == []
+
+
+def _monitor(slots, fetch=None, gpus=None) -> CapacityMonitor:
+    async def empty(url, timeout):
+        return {}
+
+    return CapacityMonitor(
+        SlotQueues(4),
+        lambda: slots,
+        fetch=fetch or empty,
+        gpu_query=gpus or (lambda: ()),
+        interval_s=30,
+        timeout_s=0.2,
+    )
+
+
+async def _async_ok():
+    return {"ok": True}
