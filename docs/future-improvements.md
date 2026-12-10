@@ -208,6 +208,9 @@ settled.
 Process and repository work that justifies a branch without being a queue
 entry. Listed so `scripts/branch_guard.py --queue` can see the slug.
 
+- `capacity-admission` — live per-slot admission (Proposed ADR-0025): the fixed
+  local concurrency cap is gone; parallel, CPU overflow, and GPU swap are
+  explicit reason codes.
 - `branch-convergence` — branch hygiene, the one-branch guard, and this queue.
 - `spynel-rereview` — re-baseline the Spynel adoption plan against v0.16.5 and
   record the Spynel-derived queue entries above.

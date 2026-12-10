@@ -46,6 +46,7 @@ from .context import (
     _upstream_error_text,
     resolve_app_hook,
 )
+from .capacity import CapacityRequest
 from .fleet_manager import FleetQueue, QueueFull, identity_from_headers
 from .hermes_model_watcher import (
     describe_hermes_profile,
@@ -61,6 +62,51 @@ _CLIENT_INPUT_ERROR_CODES = frozenset({
     "unsupported_reasoning_effort",
     "invalid_template_input",
 })
+
+
+def _output_estimate(body: Dict[str, Any]) -> int:
+    raw = body.get("max_completion_tokens", body.get("max_tokens", 256))
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 256
+
+
+def _other_gpu_profile(ctx: RouterContext, model: str) -> bool:
+    watcher = ctx.hermes_watcher
+    gpu = ctx.gpu_cfg
+    if watcher is None or gpu is None or not watcher.loaded:
+        return False
+    wanted = gpu.profile_for_model(model)
+    return bool(wanted and wanted != watcher.loaded)
+
+
+def _capacity_request(
+    ctx: RouterContext,
+    body: Dict[str, Any],
+    *,
+    priority: str,
+    role: str,
+    pinned: bool,
+    harness_id: str,
+    slot_id: str,
+    model: str,
+) -> CapacityRequest:
+    needs = required_capabilities_from_chat_body(body, role=role)
+    prompt = needs.estimated_tokens or _estimate_prompt_tokens(body)
+    return CapacityRequest(
+        prompt_uncached=int(prompt or 0),
+        out_est=_output_estimate(body),
+        priority=priority,
+        role=role or "chat",
+        pinned=pinned,
+        harness_id=harness_id,
+        slot_id=slot_id,
+        needs_tools=bool(needs.requires_tools),
+        needs_json=bool(needs.requires_json_mode),
+        needs_vision=bool(needs.requires_vision),
+        requires_other_gpu_profile=_other_gpu_profile(ctx, model),
+    )
 
 
 def _evaluate_upstream_disclosure(ctx: RouterContext, upstream: UpstreamConfig, body: Dict[str, Any]):
@@ -644,7 +690,10 @@ async def embeddings(ctx: RouterContext, request: Request) -> Response:
                 headers=embed_headers({"Retry-After": "5"}),
             )
 
-    target_queue = ctx.admission_queues["local"]
+    if ctx.local_queue_explicit or ctx.slot_queues is None:
+        target_queue = ctx.admission_queues["local"]
+    else:
+        target_queue = ctx.slot_queues.queue_for(str(decision.selected_slot_id or "embed"))
     try:
         admission = await target_queue.acquire(agent.priority)
         acquired_queue = target_queue
@@ -893,6 +942,7 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
     started = time.monotonic()
     admission = None
     acquired_queue: Optional[FleetQueue] = None
+    capacity_hold: Optional[int] = None
     admission_lane = "unresolved"
     upstream_name: Optional[str] = None
     tracked_slot_id: Optional[str] = None
@@ -965,7 +1015,7 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
         cache_status: Optional[str] = None,
         usage: Optional[Dict[str, Any]] = None,
     ) -> None:
-        nonlocal finished, tracked_slot_id
+        nonlocal finished, tracked_slot_id, capacity_hold
         if finished:
             return
         finished = True
@@ -1000,6 +1050,10 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                 type(exc).__name__,
             )
         finally:
+            hold = capacity_hold
+            capacity_hold = None
+            if hold is not None and ctx.capacity is not None:
+                ctx.capacity.release(hold)
             if a0_trigger_tracked:
                 ctx.triggers.on_agent_zero_request_end()
             if tracked_slot_id is not None and ctx.shared_manager is not None:
@@ -1008,12 +1062,38 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
             if acquired_queue is not None:
                 await acquired_queue.release()
 
-    async def admit(lane: str) -> Optional[Response]:
-        nonlocal admission_lane, admission, acquired_queue
+    async def admit(lane: str, *, capacity_req: Optional[CapacityRequest] = None) -> Optional[Response]:
+        nonlocal admission_lane, admission, acquired_queue, capacity_hold
         admission_lane = lane
         target_queue = ctx.admission_queues.get(lane)
         try:
-            if target_queue is not None:
+            if capacity_req is not None and ctx.capacity is not None:
+                pick = await ctx.capacity.pick_local(capacity_req)
+                if pick.deny_status:
+                    if pick.decision is not None:
+                        route_reason_codes.append(pick.decision.reason)
+                    await finish(
+                        "rejected",
+                        error_code=pick.deny_code,
+                        cache_status="BYPASS",
+                    )
+                    return _openai_error(
+                        "local capacity cannot admit this request",
+                        pick.deny_code or "capacity:wait",
+                        pick.deny_status,
+                        error_type="server_error",
+                        extra={"reason": pick.decision.reason if pick.decision else pick.deny_code},
+                        headers=fleet_headers(),
+                    )
+                target_queue = pick.queue
+                admission = pick.admission
+                acquired_queue = pick.queue
+                capacity_hold = pick.hold_id
+                if pick.decision is not None:
+                    route_reason_codes.append(pick.decision.reason)
+                    if pick.decision.lane == "cpu_overflow":
+                        admission_lane = pick.decision.queue
+            elif target_queue is not None:
                 admission = await target_queue.acquire(agent.priority)
                 acquired_queue = target_queue
             ctx.store.update_request(
@@ -1024,7 +1104,7 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                 requested_model=requested_model,
                 routing_strategy=intent.routing_strategy,
                 upstream_name=upstream_name,
-                admission_lane=lane,
+                admission_lane=admission_lane,
             )
             ctx.store.record_queue_event(
                 request_id=request_id,
@@ -1032,17 +1112,18 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                 event_type="admitted",
                 queue_depth=admission.queue_depth_at_admit if admission is not None else 0,
                 active_count=admission.active_at_admit if admission is not None else 0,
-                admission_lane=lane,
+                admission_lane=admission_lane,
             )
             return None
         except QueueFull as exc:
+            failed_queue = getattr(exc, "queue", None) or target_queue
             await finish("rejected", error_code="queue_full", cache_status="BYPASS")
             ctx.store.record_queue_event(
                 request_id=request_id,
                 agent=agent,
                 event_type="queue_full",
                 queue_depth=exc.queue_depth,
-                active_count=target_queue.snapshot()["active"],
+                active_count=failed_queue.snapshot()["active"] if failed_queue is not None else 0,
                 admission_lane=lane,
             )
             return _openai_error(
@@ -1055,7 +1136,7 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                         "admission_lane": lane,
                         "queue_depth": exc.queue_depth,
                         "max_queue": exc.max_queue,
-                        "max_active": target_queue.max_active,
+                        "max_active": None if failed_queue is None else failed_queue.max_active,
                     }
                 },
                 headers=fleet_headers(),
@@ -1482,7 +1563,22 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
         (slot.get("role") for slot in slots if slot.get("id") == decision.selected_slot_id),
         None,
     )
-    admission_error = await admit("local:scribe" if selected_role == "scribe" else "local")
+    capacity_req = None
+    if selected_role != "scribe" and not ctx.local_queue_explicit and ctx.capacity is not None:
+        capacity_req = _capacity_request(
+            ctx,
+            body,
+            priority=agent.priority,
+            role=str(selected_role or "chat"),
+            pinned=dedicated is not None,
+            harness_id=str((dedicated or {}).get("harness_id") or ""),
+            slot_id=str(decision.selected_slot_id or ""),
+            model=str(effective_model or ""),
+        )
+    admission_error = await admit(
+        "local:scribe" if selected_role == "scribe" else "local",
+        capacity_req=capacity_req,
+    )
     if admission_error is not None:
         return admission_error
     try:
