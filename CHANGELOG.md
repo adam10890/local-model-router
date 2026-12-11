@@ -71,6 +71,11 @@ All notable changes to this project are documented here.
 
 ### Fixed
 
+- Hermes no longer loses its pinned model after Agent Zero, Studio, or a
+  fleet-mode change returns the GPU slot to it. The restored pin can be a
+  profile name such as `local`; slot rows now carry the loaded
+  `hermes_gpu_profile`, so the name resolves instead of returning
+  `harness_model_unavailable` until a restart. Package version `0.22.1`.
 - Stop attribution and Windows installer recovery hardening (Herdr P05 and P10;
   R34, R46, R47, R48, R51):
   - `SetupEngine`, `POST /setup/cancel`, `POST /fleet/prepare-shutdown`, and

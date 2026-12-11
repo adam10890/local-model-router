@@ -98,10 +98,12 @@ class ObserverBackend:
         supports_json_mode: Optional[bool] = None,
         trust_tier: Optional[str] = None,
         compute_tier: Optional[str] = None,
+        hermes_gpu_profile: Optional[str] = None,
     ) -> None:
         """Publish verified in-process runtime facts for routing and status views."""
         facts: Dict[str, Any] = {
             "model_id": model_id,
+            "hermes_gpu_profile": hermes_gpu_profile,
             "effective_n_ctx": effective_n_ctx,
             "configured_n_ctx": configured_n_ctx,
             "context_source": context_source,
@@ -195,6 +197,7 @@ class ObserverBackend:
                 "backend_type": backend_type,
                 "base_url": base_url,
                 "model_id": runtime.get("model_id", overlay.get("model_id", slot.get("model_id"))),
+                "hermes_gpu_profile": runtime.get("hermes_gpu_profile"),
                 "router_mode": slot.get("router_mode", False),
                 "context_size": effective_context if runtime_published else configured_context,
                 "configured_context_size": configured_context,
