@@ -5,8 +5,8 @@ step, in this order. A step starts after the previous one is merged.
 
 | Step | Problem | Change | Done when |
 |---|---|---|---|
-| 1. Token estimate | Requests are booked too small, so too many can run together | Book the forwarded output limit, tool definitions, and Hebrew at its real size | Estimate tests pass; CI green |
-| 2. Measure speed, do not enforce | ADR-0025 speed checks have no data | Read `timings` from llama-server replies, keep rates **per slot**, show them in `GET /fleet/capacity` | Rates for 1, 2 and 3 parallel requests are visible on the live router after a normal day |
+| 1. Token estimate (done, #64) | Requests are booked too small, so too many can run together | Book the forwarded output limit, tool definitions, and Hebrew at its real size | Estimate tests pass; CI green |
+| 2. Measure speed, do not enforce (this PR) | ADR-0025 speed checks have no data | Read `timings` from llama-server replies, keep rates **per slot**, show them in `GET /fleet/capacity` | Rates for 1, 2 and 3 parallel requests are visible on the live router after a normal day |
 | 3. Enforce speed | Parallel requests can slow each other | Set class floors from the step 2 data, then let the checks apply | Adam approves the floors; a slow case waits and a normal one does not |
 | 4. Sleeping model | A sleeping server refuses requests, and only a request wakes it | Treat sleeping as idle: admit, and let the request wake it | A real llama-server with `--sleep-idle-seconds` wakes and answers through the router |
 

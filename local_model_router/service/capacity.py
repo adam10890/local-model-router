@@ -240,6 +240,20 @@ def swap_break_even(
     )
 
 
+# Fewer tokens than this measure start-up cost, not speed.
+MIN_PREFILL_SAMPLE_TOKENS = 64
+MIN_DECODE_SAMPLE_TOKENS = 16
+
+
+def _rate(timings: Mapping[str, Any], count_key: str, rate_key: str, minimum: int) -> Optional[float]:
+    count, rate = timings.get(count_key), timings.get(rate_key)
+    if isinstance(count, bool) or isinstance(rate, bool):
+        return None
+    if not isinstance(count, (int, float)) or not isinstance(rate, (int, float)):
+        return None
+    return float(rate) if count >= minimum and rate > 0 else None
+
+
 class Ewma:
     """One exponential moving average. The first sample is the seed."""
 
@@ -623,6 +637,8 @@ class CapacityMonitor:
         self._finished = asyncio.Event()
         self.decode = EwmaSeries()
         self.prefill = EwmaSeries()
+        # Measured per slot. Not in view_for yet, so admission ignores it.
+        self.speed: dict[str, tuple[EwmaSeries, EwmaSeries]] = {}
         self.t_swap = Ewma()
         self.cpu_queue = Ewma()
         self.cpu_service = Ewma()
@@ -677,6 +693,22 @@ class CapacityMonitor:
 
     def observe_prefill(self, k: int, tok_s: float) -> float:
         return self.prefill.update(k, tok_s)
+
+    def observe_timings(self, slot_id: str, timings: Mapping[str, Any]) -> None:
+        """Learn speed from a finished reply's llama-server ``timings``.
+
+        ``k`` is how many requests that slot holds when this one finishes.
+        """
+        # ponytail: k at finish, not the average over the reply; track overlap if it misleads.
+        held = sum(1 for _tokens, _floor, slot in self._inflight.values() if slot == slot_id)
+        k = max(1, held)
+        decode, prefill = self.speed.setdefault(slot_id, (EwmaSeries(), EwmaSeries()))
+        rate = _rate(timings, "predicted_n", "predicted_per_second", MIN_DECODE_SAMPLE_TOKENS)
+        if rate is not None:
+            decode.update(k, rate)
+        rate = _rate(timings, "prompt_n", "prompt_per_second", MIN_PREFILL_SAMPLE_TOKENS)
+        if rate is not None:
+            prefill.update(k, rate)
 
     def observe_swap(self, seconds: float, *, at: Optional[float] = None) -> float:
         self.last_swap_at = time.time() if at is None else at
@@ -895,6 +927,13 @@ class CapacityMonitor:
                 "t_swap_s": self.t_swap.value,
                 "cpu_queue_s": self.cpu_queue.value,
                 "cpu_service_s": self.cpu_service.value,
+            },
+            "speed": {
+                slot_id: {
+                    "decode_tok_s": {str(k): v for k, v in sorted(decode.mapping().items())},
+                    "prefill_tok_s": {str(k): v for k, v in sorted(prefill.mapping().items())},
+                }
+                for slot_id, (decode, prefill) in self.speed.items()
             },
             "alarms": list(self._alarms),
             "reasons": dict(self.reasons),

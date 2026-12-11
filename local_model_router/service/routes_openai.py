@@ -1040,6 +1040,7 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
         decision: Any = None,
         cache_status: Optional[str] = None,
         usage: Optional[Dict[str, Any]] = None,
+        timings: Optional[Dict[str, Any]] = None,
     ) -> None:
         nonlocal finished, tracked_slot_id, capacity_hold
         if finished:
@@ -1076,6 +1077,8 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                 type(exc).__name__,
             )
         finally:
+            if timings and status == "completed" and slot_id and ctx.capacity is not None:
+                ctx.capacity.observe_timings(slot_id, timings)
             hold = capacity_hold
             capacity_hold = None
             if hold is not None and ctx.capacity is not None:
@@ -1862,6 +1865,7 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                     decision=decision,
                     cache_status="BYPASS",
                     usage=usage_extractor.usage(),
+                    timings=usage_extractor.timings(),
                 )
 
             async def managed_stream():
@@ -2038,6 +2042,7 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                     decision=decision,
                     cache_status=cache_status,
                     usage=_dict_or_empty(upstream_json.get("usage")),
+                    timings=_dict_or_empty(upstream_json.get("timings")),
                 )
                 # A reply that failed validation is never cached: caching it
                 # would serve the same bad body again as a hit, skipping this

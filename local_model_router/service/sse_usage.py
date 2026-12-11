@@ -27,6 +27,7 @@ class SseUsageExtractor:
         self._prompt_tokens = 0
         self._completion_tokens = 0
         self._seen = False
+        self._timings: Dict[str, Any] = {}
 
     def feed(self, chunk: bytes) -> None:
         if not chunk:
@@ -84,6 +85,14 @@ class SseUsageExtractor:
             return
         if not isinstance(parsed, dict):
             return
+        timings = parsed.get("timings")
+        if isinstance(timings, dict):
+            # Counts and rates only; llama-server sends them in the last chunk.
+            self._timings = {
+                key: value
+                for key, value in timings.items()
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+            }
         usage = parsed.get("usage")
         if not isinstance(usage, dict):
             return
@@ -96,6 +105,9 @@ class SseUsageExtractor:
         if completion_tokens is not None:
             self._completion_tokens = completion_tokens
         self._seen = True
+
+    def timings(self) -> Dict[str, Any]:
+        return dict(self._timings)
 
     def usage(self) -> Dict[str, int]:
         if not self._seen:
