@@ -467,7 +467,11 @@ def vram_alarms(gpus: Any) -> list[str]:
 def can_admit_parallel(
     req: CapacityRequest, view: CapacityView
 ) -> tuple[bool, tuple[str, ...]]:
-    """Slot ceiling, unified KV budget, decode floor, and TTFT SLA."""
+    """Slot ceiling, unified KV budget, decode floor, and TTFT SLA.
+
+    The two speed gates apply only next to running work. On an idle slot there
+    is nothing to protect and waiting cannot make the model faster.
+    """
     failures: list[str] = []
     if view.is_sleeping:
         failures.append("sleeping")
@@ -482,6 +486,8 @@ def can_admit_parallel(
             failures.append("kv_budget")
         elif view.n_eff > 1 and need > context_budget(view.pool_tokens, view.n_eff):
             failures.append("kv_budget")
+    if view.active <= 0:
+        return (not failures), tuple(failures)
     t_min, ttft_limit = class_limits(req.priority)
     rate = view.decode_tok_s.get(view.active + 1)
     floors = [floor for floor in (t_min, *view.running_floors) if floor is not None]
@@ -604,7 +610,7 @@ class CapacityMonitor:
         self.last_swap_at: Optional[float] = None
         self.reasons: dict[str, int] = {code: 0 for code in REASON_CODES}
         self._obs: dict[str, SlotObservation] = {}
-        self._inflight: dict[int, tuple[int, Optional[float]]] = {}
+        self._inflight: dict[int, tuple[int, Optional[float], str]] = {}
         self._seq = 0
         self._alarms: list[str] = []
         self._poll_error: Optional[str] = None
@@ -614,24 +620,31 @@ class CapacityMonitor:
 
     @property
     def used_tokens(self) -> int:
-        return sum(tokens for tokens, _floor in self._inflight.values())
+        return sum(tokens for tokens, _floor, _slot in self._inflight.values())
 
     @property
     def running_floors(self) -> tuple[float, ...]:
         return tuple(
-            floor for _tokens, floor in self._inflight.values() if floor is not None
+            floor
+            for _tokens, floor, _slot in self._inflight.values()
+            if floor is not None
         )
 
-    def hold(self, tokens: int, priority: str) -> int:
+    def hold(self, tokens: int, priority: str, slot_id: str = "") -> int:
         """Book KV for an admitted request. The token is an integer, not a prompt."""
         self._seq += 1
         floor, _ttft = class_limits(priority)
-        self._inflight[self._seq] = (max(0, int(tokens)), floor)
+        self._inflight[self._seq] = (max(0, int(tokens)), floor, slot_id)
         return self._seq
 
     def release(self, hold_id: Optional[int]) -> None:
-        if hold_id is not None:
-            self._inflight.pop(hold_id, None)
+        if hold_id is None:
+            return
+        held = self._inflight.pop(hold_id, None)
+        obs = None if held is None else self._obs.get(held[2])
+        if obs is not None and obs.active > 0:
+            # The census is up to one poll old and may still count this request.
+            obs.active -= 1
 
     def observe_decode(self, k: int, tok_s: float) -> float:
         return self.decode.update(k, tok_s)
@@ -676,20 +689,24 @@ class CapacityMonitor:
     def view_for(self, slot_id: str, *, now: Optional[float] = None) -> CapacityView:
         obs = self._obs.get(slot_id)
         cpu = self._cpu_observation()
+        # Each slot is its own llama-server, so only its own holds count here.
+        held = [row for row in self._inflight.values() if row[2] == slot_id]
         n_ctx_cpu = None
         if cpu is not None:
             n_ctx_cpu = cpu.n_ctx or cpu.context_size
         return CapacityView(
             total_slots=None if obs is None else obs.total_slots,
-            active=0 if obs is None else obs.active,
+            active=max(len(held), 0 if obs is None else obs.active),
             pool_tokens=None if obs is None else obs.n_ctx,
-            used_tokens=self.used_tokens,
+            used_tokens=sum(tokens for tokens, _floor, _slot in held),
             is_sleeping=False if obs is None else obs.is_sleeping,
             model_path="" if obs is None else obs.model_path,
             n_ctx=None if obs is None else obs.n_ctx,
             decode_tok_s=self.decode.mapping(),
             prefill_tok_s=self.prefill.mapping(),
-            running_floors=self.running_floors,
+            running_floors=tuple(
+                floor for _tokens, floor, _slot in held if floor is not None
+            ),
             t_swap_s=self.t_swap.value,
             last_swap_at=self.last_swap_at,
             now=time.time() if now is None else now,
@@ -718,7 +735,8 @@ class CapacityMonitor:
         if not self.fresh(slot_id):
             queue = self.slot_queues.queue_for(slot_id)
             admission = await self._acquire(queue, req.priority)
-            return AdmissionPick(queue, admission, None, None, None, None)
+            hold_id = self._book(req, slot_id)
+            return AdmissionPick(queue, admission, None, None, None, hold_id)
 
         view = self.view_for(slot_id)
         decision = choose_lane(req, view)
@@ -740,7 +758,7 @@ class CapacityMonitor:
             await queue.apply_max_active(view.total_slots)
             admission = await self._acquire(queue, req.priority)
             if can_admit_parallel(req, self.view_for(slot_id))[0]:
-                hold_id = self.hold(req.prompt_uncached + req.out_est, req.priority)
+                hold_id = self._book(req, slot_id)
                 granted = LaneDecision("parallel", REASON_PARALLEL, f"local:{slot_id}")
                 self.record(granted.reason)
                 return AdmissionPick(queue, admission, granted, None, None, hold_id)
@@ -759,9 +777,12 @@ class CapacityMonitor:
         if view.total_slots is not None:
             await queue.apply_max_active(view.total_slots)
         admission = await self._acquire(queue, req.priority)
-        hold_id = self.hold(req.prompt_uncached + req.out_est, req.priority)
+        hold_id = self._book(req, slot_id)
         self.record(decision.reason)
         return AdmissionPick(queue, admission, decision, None, None, hold_id)
+
+    def _book(self, req: CapacityRequest, slot_id: str) -> int:
+        return self.hold(req.prompt_uncached + req.out_est, req.priority, slot_id)
 
     async def _acquire(self, queue: FleetQueue, priority: str) -> Admission:
         try:

@@ -21,11 +21,13 @@ A background poller, off the request path, reads `/props` (`total_slots`, `n_ctx
 `can_admit_parallel` admits another request on the loaded GPU model only when all of these hold:
 
 1. Active count `k` is below live `total_slots` `S`, and the model is not sleeping.
-2. Unified KV budget `P - U - M` covers `prompt_uncached + out_est`, with `M = max(5% * P, 4096)`. `P` is `n_ctx` from `/props`. `U` is the sum of tokens booked for admitted requests.
+2. Unified KV budget `P - U - M` covers `prompt_uncached + out_est`, with `M = max(5% * P, 4096)`. `P` is `n_ctx` from `/props`. `U` is the sum of tokens booked for requests admitted to that slot.
 3. Decode rate `r(k+1)` is at least the incoming class floor and at least the floor of every running request.
 4. `TTFT = prompt_uncached / pp(k+1)` is within the class SLA.
 
 Class defaults: `high` is 40 tok/s and 4s TTFT, `normal` is 20 tok/s and 10s TTFT, `low` has no floor. Missing measurements fail a check that has a floor. `low` with no running floor does not.
+
+Checks 3 and 4 apply only when `k > 0`. They protect running work, and on an idle slot waiting cannot make the model faster, so refusing there would refuse forever. `k` is the larger of the last `/slots` count and the router's own open holds on that slot, and releasing a hold lowers the polled count until the next probe.
 
 `choose_lane` is pure and sees only compute facts (token counts, class, role, pin, capabilities, timing). It does not read or write task or agent state.
 
@@ -51,3 +53,4 @@ Neutral / follow-up: confirm with `tests/test_capacity_admission.py` and `python
 | Version | Date | Author | Change |
 |---|---|---|---|
 | 0.1 | 2026-12-10 | agent | Initial proposal |
+| 0.2 | 2026-12-11 | agent | Idle slots skip the speed checks; `k` and `U` are per slot |

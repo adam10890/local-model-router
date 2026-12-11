@@ -100,11 +100,15 @@ def test_can_admit_parallel_enforces_each_gate():
     )
     assert "kv_budget" in failures
 
-    slow = _view(decode_tok_s={1: 30.0})
+    # Speed gates protect a slot that is already working (k = 1 -> rate at 2).
+    slow = _view(active=1, decode_tok_s={2: 30.0}, prefill_tok_s={2: 4_000.0})
     ok, failures = can_admit_parallel(_req(priority="high"), slow)
     assert "decode_floor" in failures
     assert (
-        can_admit_parallel(_req(priority="normal"), _view(decode_tok_s={1: 20.0}))[0]
+        can_admit_parallel(
+            _req(priority="normal"),
+            _view(active=1, decode_tok_s={2: 20.0}, prefill_tok_s={2: 4_000.0}),
+        )[0]
         is True
     )
     assert can_admit_parallel(_req(priority="low"), _view(decode_tok_s={}))[0] is True
@@ -118,7 +122,7 @@ def test_can_admit_parallel_enforces_each_gate():
     ok, failures = can_admit_parallel(_req(priority="low"), running)
     assert "decode_floor" in failures
 
-    high_ttft = _view(prefill_tok_s={1: 1_000.0})
+    high_ttft = _view(active=1, decode_tok_s={2: 80.0}, prefill_tok_s={2: 1_000.0})
     ok, failures = can_admit_parallel(
         _req(priority="high", prompt_uncached=8_000), high_ttft
     )
@@ -139,6 +143,69 @@ def test_can_admit_parallel_enforces_each_gate():
         )[0]
         is True
     )
+
+
+def test_idle_slot_admits_without_speed_evidence_but_keeps_hard_limits():
+    for priority in ("high", "normal", "low"):
+        for rates in ({}, {1: 2.0}):  # never measured, and measured slow (CPU only)
+            idle = _view(decode_tok_s=rates, prefill_tok_s=rates)
+            assert can_admit_parallel(_req(priority=priority), idle) == (True, ())
+
+    # ADR-0025: next to running work, a missing measurement still refuses.
+    busy = _view(active=1, decode_tok_s={}, prefill_tok_s={})
+    assert can_admit_parallel(_req(), busy) == (False, ("decode_floor", "ttft"))
+
+    # Waiting cannot fix speed, but these limits are real even when idle.
+    assert "sleeping" in can_admit_parallel(_req(), _view(is_sleeping=True))[1]
+    assert "kv_budget" in can_admit_parallel(_req(prompt_uncached=99_000), _view())[1]
+
+
+def test_unmeasured_single_slot_serves_sequential_and_queued_requests():
+    """The live path: nothing feeds the rates, and the census is up to 15s old."""
+
+    async def scenario():
+        monitor = _monitor([])
+        seed = dict(total_slots=1, n_ctx=65_536, role="chat")
+
+        # Admitted before the first probe, then seen as busy by the poller.
+        first = await monitor.pick_local(_req())
+        assert first.deny_status is None
+        monitor.seed_slot("slot_chat", active=1, **seed)
+
+        # A second request waits its turn instead of getting a 429.
+        waiting = asyncio.create_task(monitor.pick_local(_req()))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not waiting.done()
+        monitor.release(first.hold_id)
+        await first.queue.release()
+        second = await asyncio.wait_for(waiting, 1)
+        assert second.deny_status is None
+
+        # The next poll has not run, so only our own release clears the count.
+        monitor.release(second.hold_id)
+        await second.queue.release()
+        third = await asyncio.wait_for(monitor.pick_local(_req()), 1)
+        assert third.deny_status is None
+        assert "capacity:wait" not in monitor.reasons
+
+    asyncio.run(scenario())
+
+
+def test_busy_slot_does_not_block_an_idle_one():
+    async def scenario():
+        monitor = _monitor([])
+        monitor.seed_slot("slot_chat", total_slots=1, n_ctx=100_000, role="chat")
+        monitor.seed_slot("utility_cpu", total_slots=1, n_ctx=16_384, role="utility")
+        chat = await monitor.pick_local(_req(prompt_uncached=40_000))
+        assert chat.deny_status is None
+        utility = await monitor.pick_local(
+            _req(slot_id="utility_cpu", role="utility", pinned=True)
+        )
+        assert utility.deny_status is None
+        assert monitor.used_tokens == 40_140
+
+    asyncio.run(scenario())
 
 
 def test_ewma_seeds_then_smooths_and_keys_by_concurrency():
