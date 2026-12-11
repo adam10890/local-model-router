@@ -140,6 +140,8 @@ def test_windows_validation_separates_pr_nightly_and_nvidia_evidence():
     # pwsh hid failing tests here: it returns only the last command's exit code.
     for step in workflow.split("- name: Core suite and coverage gates")[1:]:
         assert "shell: bash" in step.split("run: |")[0]
+    for text in (workflow, release_workflow):
+        assert text.count(".[dev,agents,mcp]") == text.count('-e ".[')
     assert "test_windows_cleanroom.ps1" in workflow
     assert "-FullOfflineSetup -Backend cpu -Lifecycle" in workflow
     assert "self-hosted, windows, x64, nvidia" in workflow
