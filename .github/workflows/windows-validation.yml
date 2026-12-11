@@ -45,7 +45,8 @@ jobs:
           cache: pip
       - run: python -m pip install -e ".[dev,agents]"
       - name: Core suite and coverage gates
-        shell: pwsh
+        # bash stops at the first failing command. pwsh reports only the last one.
+        shell: bash
         run: |
           coverage run --source=local_model_router -m pytest tests/ -q
           coverage report --fail-under=75
@@ -83,7 +84,8 @@ jobs:
           cache: pip
       - run: python -m pip install -e ".[dev,agents]"
       - name: Core suite and coverage gates
-        shell: pwsh
+        # bash stops at the first failing command. pwsh reports only the last one.
+        shell: bash
         run: |
           coverage run --source=local_model_router -m pytest tests/ -q
           coverage report --fail-under=75
