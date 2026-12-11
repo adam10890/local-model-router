@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 
 from starlette.testclient import TestClient
@@ -279,7 +280,8 @@ def test_finished_request_triggers_a_live_probe():
 
     async def scenario():
         slot = {"id": "slot_chat", "role": "chat", "base_url": "http://127.0.0.1:9/v1"}
-        monitor = _monitor([slot], _idle_server)  # its timer is 30 seconds
+        # The timer is 30 seconds. A slow GPU query must not delay the waiting request.
+        monitor = _monitor([slot], _idle_server, gpus=lambda: time.sleep(0.3))
         loop = asyncio.create_task(monitor.run())
         await _settle()
         assert monitor._polls == 0
@@ -294,7 +296,8 @@ def test_finished_request_triggers_a_live_probe():
         assert not waiting.done()
         await _done(monitor, ours)
         assert (await asyncio.wait_for(waiting, 5)).deny_status is None
-        assert monitor._polls >= 1
+        # Only the server reports one slot; the seeded reading said three.
+        assert monitor._obs["slot_chat"].total_slots == 1
         loop.cancel()
 
     asyncio.run(scenario())
