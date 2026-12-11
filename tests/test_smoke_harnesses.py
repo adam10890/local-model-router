@@ -263,6 +263,8 @@ def test_hermes_canary_is_isolated_tool_free_and_sanitized(monkeypatch):
         assert "base_url: http://127.0.0.1:9001/harnesses/hermes/v1" in config
         assert "http://127.0.0.1:9000" not in config
         assert kwargs["shell"] is False
+        assert args[args.index("--provider") + 1] == "custom"
+        assert "--ignore-user-config" not in args  # it would drop the canary config.yaml
         return subprocess.CompletedProcess(
             args, 0, "Hermes banner\nIMPERIUM_CANARY_OK\n", "private stderr"
         )
@@ -283,7 +285,7 @@ def test_hermes_canary_is_isolated_tool_free_and_sanitized(monkeypatch):
     assert result == {"status": "pass", "evidence": "tested", "routing": "verified"}
     assert observed["args"][1:3] == ["-z", module._HERMES_CANARY_PROMPT]
     assert observed["args"][observed["args"].index("-t") + 1] == module._HERMES_CANARY_TOOLSET
-    assert "--ignore-user-config" in observed["args"]
+    assert "--ignore-user-config" not in observed["args"]
     assert "OPENAI_API_KEY" not in observed["env"]
     assert "ANTHROPIC_OAUTH_TOKEN" not in observed["env"]
     assert observed["env"]["ROUTER_API_KEY"] == "router-secret"
@@ -521,3 +523,53 @@ def test_smoke_dispatches_pi_canary(monkeypatch):
 
     assert seen == ["http://router:9000/harnesses/pi/v1"]
     assert report["evidence"]["pi"]["client_canary"]["status"] == "pass"
+
+
+def test_canary_debug_prints_failed_client_output_to_console_only(monkeypatch, capsys):
+    module = _script_module()
+    failed = subprocess.CompletedProcess(["x"], 2, "", "ValueError: context too small")
+    monkeypatch.delenv("IMPERIUM_CANARY_DEBUG", raising=False)
+    module._canary_outcome(failed, 1, lambda: 1)
+    assert capsys.readouterr().err == ""
+    monkeypatch.setenv("IMPERIUM_CANARY_DEBUG", "1")
+    verdict = module._canary_outcome(failed, 1, lambda: 1)
+    assert "ValueError: context too small" in capsys.readouterr().err
+    assert verdict["reason_code"] == "client_canary_failed"
+    assert "context" not in json.dumps(verdict)
+
+
+def test_canary_launch_errors_are_distinct_and_content_free(monkeypatch, capsys):
+    module = _script_module()
+    monkeypatch.setenv("IMPERIUM_CANARY_DEBUG", "1")
+
+    def boom(*_a, **_k):
+        raise PermissionError(13, "private detail")
+
+    result = module._run_pi_canary(
+        "u", "r", "k", 1, which=lambda _n: "pi", run=boom, request_count=lambda *_a: 1
+    )
+    assert result["reason_code"] == "client_launch_failed"
+    assert "private" not in json.dumps(result)
+    assert "PermissionError errno=13" in capsys.readouterr().err
+
+
+def test_hermes_failure_prints_gateway_log_tail_with_key_redacted(monkeypatch, capsys):
+    module = _script_module()
+    monkeypatch.setenv("IMPERIUM_CANARY_DEBUG", "1")
+
+    def run(args, **kwargs):
+        logs = Path(kwargs["env"]["HERMES_HOME"]) / "logs"
+        logs.mkdir()
+        (logs / "errors.log").write_text("Agent idle for 120s key=router-secret", encoding="utf-8")
+        (logs / "managed-worker.log").write_text("Traceback: boom router-secret", encoding="utf-8")
+        return subprocess.CompletedProcess(args, 2, "", "")
+
+    result = module._run_hermes_canary(
+        "model:\n  base_url: http://x/v1\n", "http://y/v1", "http://y", "router-secret", 1,
+        which=lambda _n: "hermes", run=run, request_count=lambda *_a: 1,
+    )
+    err = capsys.readouterr().err
+    assert "Agent idle for 120s key=<key>" in err
+    assert "Traceback: boom <key>" in err
+    assert "router-secret" not in err
+    assert result["reason_code"] == "client_canary_failed"

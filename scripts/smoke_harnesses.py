@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.request
@@ -196,7 +197,9 @@ def _run_hermes_canary(
         return _unknown("setup_base_url_missing")
     before_count = request_count(router_base_url, api_key, "hermes", timeout)
     try:
-        with tempfile.TemporaryDirectory(prefix="imperium-hermes-canary-") as directory:
+        with tempfile.TemporaryDirectory(
+            prefix="imperium-hermes-canary-", ignore_cleanup_errors=True  # client may hold files open
+        ) as directory:
             root = Path(directory)
             home = root / "home"
             workspace = root / "workspace"
@@ -211,10 +214,13 @@ def _run_hermes_canary(
                     "-m",
                     "local",
                     "--provider",
-                    "imperium",
+                    # The manifest's primary path (model.provider: custom); the named
+                    # `imperium` entry is optional.
+                    "custom",
                     "-t",
                     _HERMES_CANARY_TOOLSET,
-                    "--ignore-user-config",
+                    # No --ignore-user-config: it freezes code defaults and drops the
+                    # canary's own config.yaml. HERMES_HOME is a temp dir, so it is isolated.
                     "--ignore-rules",
                     "--in",
                     str(workspace),
@@ -228,18 +234,39 @@ def _run_hermes_canary(
                 check=False,
                 stdin=subprocess.DEVNULL,
             )
+            if result.returncode != 0:
+                # Hermes -z runs the turn in a gateway; its logs say why a turn was lost.
+                # managed-worker.log holds the worker's traceback (Hermes redacts it on write).
+                for name in ("errors.log", "gateway.log", "managed-worker.log"):
+                    log = home / "logs" / name
+                    if log.is_file():
+                        tail = log.read_text(encoding="utf-8", errors="replace")[-3000:]
+                        _debug(f"hermes {name}:\n{tail.replace(api_key, '<key>') if api_key else tail}")
     except subprocess.TimeoutExpired:
         return _unknown("client_canary_timeout")
-    except OSError:
-        return _unknown("client_canary_failed")
+    except OSError as exc:
+        return _launch_failed(exc)
     return _canary_outcome(
         result, before_count, lambda: request_count(router_base_url, api_key, "hermes", timeout)
     )
 
 
+def _debug(message: str) -> None:
+    """Console only (CI log), never the artifact: the fixed canary prompt carries no secrets."""
+    if os.environ.get("IMPERIUM_CANARY_DEBUG") == "1":
+        print(f"[DEBUG] {message}", file=sys.stderr)
+
+
+def _launch_failed(exc: OSError) -> dict:
+    _debug(f"client launch failed: {type(exc).__name__} errno={exc.errno} winerror={getattr(exc, 'winerror', None)}")
+    return _unknown("client_launch_failed")
+
+
 def _canary_outcome(result, before_count, count_after) -> dict:
     """Shared, content-free verdict: client exit, exact reply, router counter moved."""
     if result.returncode != 0:
+        tail = ((result.stdout or "")[-2000:] + "\n" + (result.stderr or "")[-4000:]).strip()
+        _debug(f"client exit {result.returncode}:\n{tail}")
         return _unknown("client_canary_failed")
     if _HERMES_CANARY_RESPONSE not in (result.stdout or ""):
         return _unknown("unexpected_response")
@@ -276,7 +303,9 @@ def _run_pi_canary(
         "models": [{"id": "local", "name": "Imperium canary"}],
     }}}
     try:
-        with tempfile.TemporaryDirectory(prefix="imperium-pi-canary-") as directory:
+        with tempfile.TemporaryDirectory(
+            prefix="imperium-pi-canary-", ignore_cleanup_errors=True  # client may hold files open
+        ) as directory:
             root = Path(directory)
             agent_dir = root / "agent"
             workspace = root / "workspace"
@@ -319,8 +348,8 @@ def _run_pi_canary(
             )
     except subprocess.TimeoutExpired:
         return _unknown("client_canary_timeout")
-    except OSError:
-        return _unknown("client_canary_failed")
+    except OSError as exc:
+        return _launch_failed(exc)
     return _canary_outcome(
         result, before_count, lambda: request_count(router_base_url, api_key, "pi", timeout)
     )
