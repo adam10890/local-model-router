@@ -283,8 +283,10 @@ try {
         }
     }
     if ($FullOfflineSetup) {
+        # /no_think (Qwen3): at the canary's 64K window, open-ended thinking on a CPU can
+        # outlast the 120s agent limit. This step only proves that an agent answers.
         $AgentRun = Invoke-RestMethod "http://127.0.0.1:9100/agents/code-review/runs" -Method Post `
-            -ContentType "application/json" -Body (@{ input = "Review: def add(a, b): return a + b" } | ConvertTo-Json) `
+            -ContentType "application/json" -Body (@{ input = "Review: def add(a, b): return a + b /no_think" } | ConvertTo-Json) `
             -TimeoutSec 180
         if (-not $AgentRun.output) { throw "The offline Agent Library run returned no output." }
     }
