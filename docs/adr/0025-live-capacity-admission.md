@@ -21,7 +21,7 @@ A background poller, off the request path, reads `/props` (`total_slots`, `n_ctx
 `can_admit_parallel` admits another request on the loaded GPU model only when all of these hold:
 
 1. Active count `k` is below live `total_slots` `S`, and the model is not sleeping.
-2. Unified KV budget `P - U - M` covers `prompt_uncached + out_est`, with `M = max(5% * P, 4096)`. `P` is `n_ctx` from `/props`. `U` is the sum of tokens booked for requests admitted to that slot.
+2. Unified KV budget `P - U - M` covers `prompt_uncached + out_est`, with `M = max(5% * P, 4096)`. `P` is `n_ctx` from `/props`. `U` is the sum of tokens booked for requests admitted to that slot. `prompt_uncached` counts message text, tool definitions, and tool calls, at 3 characters per token for ASCII and 2 for other scripts. `out_est` is the client's limit, or else the default limit the router forwards, or 2048 when there is none. An estimate the client did not ask for is cut to the request's own context share, so it cannot cause a refusal by itself.
 3. Decode rate `r(k+1)` is at least the incoming class floor and at least the floor of every running request.
 4. `TTFT = prompt_uncached / pp(k+1)` is within the class SLA.
 
@@ -58,3 +58,4 @@ Neutral / follow-up: confirm with `tests/test_capacity_admission.py` and `python
 | 0.2 | 2026-12-11 | agent | Idle slots skip checks 2-4; `k` and `U` are per slot; the census ignores `id_task` |
 | 0.3 | 2026-12-11 | Adam, agent | An unmeasured rate no longer refuses parallel work |
 | 0.4 | 2026-12-11 | Adam, agent | Requests wait up to 120s for room; a finished request triggers a probe |
+| 0.5 | 2026-12-11 | Adam, agent | Book the forwarded output limit, tool definitions, and non-Latin text |

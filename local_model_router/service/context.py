@@ -581,20 +581,27 @@ def _estimate_prompt_tokens(body: Dict[str, Any]) -> int:
     messages = body.get("messages")
     if not isinstance(messages, list):
         return 0
-    chars = 0
+    texts: list[str] = []
+    if body.get("tools"):
+        texts.append(json.dumps(body["tools"], ensure_ascii=False, default=str))
     for message in messages:
         if not isinstance(message, dict):
             continue
         content = message.get("content")
         if isinstance(content, str):
-            chars += len(content)
+            texts.append(content)
         elif isinstance(content, list):
             for part in content:
                 if isinstance(part, dict):
                     text = part.get("text")
                     if isinstance(text, str):
-                        chars += len(text)
-    return max(0, chars // 3)
+                        texts.append(text)
+        if message.get("tool_calls"):
+            texts.append(json.dumps(message["tool_calls"], ensure_ascii=False, default=str))
+    # About 3 characters per token for ASCII and 2 for Hebrew and other scripts.
+    total = sum(map(len, texts))
+    ascii_chars = sum(len(text.encode("ascii", "ignore")) for text in texts)
+    return ascii_chars // 3 + (total - ascii_chars) // 2
 
 
 def _context_for_slot(

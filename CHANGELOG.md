@@ -71,6 +71,11 @@ All notable changes to this project are documented here.
 
 ### Fixed
 
+- Capacity admission books realistic request sizes. A request without an output
+  limit was booked as 256 output tokens even when the router forwards a default
+  of 16,384; tool definitions and tool calls were not counted; and Hebrew text
+  was counted about a third too low. The context headers use the same prompt
+  estimate. Package version `0.22.5`.
 - A local request that has no room yet waits up to 120 seconds instead of
   failing at once with HTTP 429 `capacity:wait`. Every finished request
   recalculates the free capacity, wakes the waiting requests, and triggers a
