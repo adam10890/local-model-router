@@ -1124,3 +1124,25 @@ def test_hermes_opt_in_swap_wait_timeout_returns_503(tmp_path, monkeypatch):
             watcher._task = None
 
     asyncio.run(scenario())
+
+
+def test_hermes_profile_pin_resolves_after_model_reload(tmp_path, monkeypatch):
+    """A profile without model_id is re-pinned by its name once a hold or mode change ends."""
+    app, _manager, watcher = _app(tmp_path, monkeypatch)
+    calls = _patch_forward(monkeypatch)
+    watcher.cfg.profiles["ornith"].pop("model_id")
+    watcher._live_model_id = "Live-Model-Q3-00001-of-00002"
+    watcher._publish_loaded("ornith")
+    client = TestClient(app)
+    path = "/harnesses/hermes/v1/chat/completions"
+    assert _chat(client, path=path).status_code == 200
+
+    watcher._clear_loaded_runtime()
+    watcher._live_model_id = "Live-Model-Q3-00001-of-00002"
+    watcher._publish_loaded("ornith")
+    mode = client.post("/fleet/mode", json={"mode": "balanced"})
+    assert mode.json()["hermes_pin"] == "ornith"
+
+    response = _chat(client, path=path)
+    assert response.status_code == 200, response.json()
+    assert len(calls) == 2

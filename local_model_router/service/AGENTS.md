@@ -214,6 +214,8 @@ point: `__main__.py` (`python -m local_model_router`).
   the hot-swapped GPU slot (`slot_chat`). Agent Zero inference automatically
   shifts `hermes/default` to `utility_cpu` (with in-flight request counting and
   bounded idle-TTL restore) without persisting transient pins to disk.
+  The restore may pin a GPU profile name (`local`), so `publish_hermes_gpu`
+  publishes `hermes_gpu_profile` and `/slots` rows carry the loaded profile.
 - Default posture stays: no Docker socket, no container lifecycle.
   No prompt logging ever.
 - Public binds without auth must keep refusing to start.
