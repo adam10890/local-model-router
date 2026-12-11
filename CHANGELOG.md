@@ -71,6 +71,14 @@ All notable changes to this project are documented here.
 
 ### Fixed
 
+- An idle local slot accepts chat again instead of returning HTTP 429
+  `capacity:wait`. The slot census read `id_task`, which llama-server keeps on
+  idle slots, so a slot that had served one request counted as busy forever.
+  The KV margin used up the packaged 4096-token window, and the speed checks
+  needed rates that nothing measures yet. The margin and speed checks now apply
+  only next to running work, a request that waited for a single slot
+  is no longer refused on an old slot count, and token holds count only against
+  their own slot. Package version `0.22.2`.
 - Hermes no longer loses its pinned model after Agent Zero, Studio, or a
   fleet-mode change returns the GPU slot to it. The restored pin can be a
   profile name such as `local`; slot rows now carry the loaded
