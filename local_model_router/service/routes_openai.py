@@ -1075,6 +1075,7 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
         try:
             if capacity_req is not None and ctx.capacity is not None:
                 pick = await ctx.capacity.pick_local(capacity_req)
+                admission = pick.admission
                 if pick.deny_status:
                     if pick.decision is not None:
                         route_reason_codes.append(pick.decision.reason)
@@ -1092,7 +1093,6 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                         headers=fleet_headers(),
                     )
                 target_queue = pick.queue
-                admission = pick.admission
                 acquired_queue = pick.queue
                 capacity_hold = pick.hold_id
                 if pick.decision is not None:

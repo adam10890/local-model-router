@@ -13,7 +13,7 @@ import re
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
 from local_model_router.helpers.compute_monitor import query_gpus
@@ -36,6 +36,8 @@ SWAP_HOLD_FLOOR_S = 300.0
 SWAP_HOLD_MULTIPLE = 5.0
 POLL_INTERVAL_S = 15.0
 POLL_TIMEOUT_S = 0.5
+PROBE_SETTLE_S = 0.25
+CAPACITY_WAIT_S = 120.0
 
 REASON_PARALLEL = "capacity:parallel"
 REASON_SWAP = "capacity:swap"
@@ -504,6 +506,20 @@ def can_admit_parallel(
     return (not failures), tuple(failures)
 
 
+def _needs_more_than_a_release(req: CapacityRequest, view: CapacityView) -> bool:
+    """True when a finished request would not help: a sleeping model or ADR-0026."""
+    if view.is_sleeping:
+        return True
+    if view.n_eff <= 1 or view.pool_tokens is None:
+        return False
+    need = req.prompt_uncached + req.out_est
+    return need > context_budget(view.pool_tokens, view.n_eff)
+
+
+def _with_wait(admission: Admission, seconds: float) -> Admission:
+    return replace(admission, queued_ms=admission.queued_ms + int(seconds * 1000))
+
+
 def _in_swap_hold(view: CapacityView) -> bool:
     if view.last_swap_at is None:
         return False
@@ -602,6 +618,9 @@ class CapacityMonitor:
         self._gpu_query = gpu_query or query_gpus
         self.interval_s = interval_s
         self.timeout_s = timeout_s
+        self.wait_s = CAPACITY_WAIT_S
+        self._changed = asyncio.Event()
+        self._finished = asyncio.Event()
         self.decode = EwmaSeries()
         self.prefill = EwmaSeries()
         self.t_swap = Ewma()
@@ -641,10 +660,17 @@ class CapacityMonitor:
         if hold_id is None:
             return
         held = self._inflight.pop(hold_id, None)
+        self._wake_waiters()
+        self._finished.set()
         obs = None if held is None else self._obs.get(held[2])
         if obs is not None and obs.active > 0:
             # The census is up to one poll old and may still count this request.
             obs.active -= 1
+
+    def _wake_waiters(self) -> None:
+        """Let every waiting request check again. Each wake uses a fresh event."""
+        changed, self._changed = self._changed, asyncio.Event()
+        changed.set()
 
     def observe_decode(self, k: int, tok_s: float) -> float:
         return self.decode.update(k, tok_s)
@@ -749,37 +775,55 @@ class CapacityMonitor:
             admission = await self._acquire(queue, req.priority)
             self.record(decision.reason)
             return AdmissionPick(queue, admission, decision, None, None, None)
-        if decision.lane == "parallel":
-            return await self._admit_parallel(req, view, slot_id, decision)
+        if (
+            decision.lane not in ("parallel", "wait")
+            or req.requires_other_gpu_profile
+            or _needs_more_than_a_release(req, view)
+        ):
+            self.record(REASON_WAIT)
+            return AdmissionPick(None, None, decision, 429, REASON_WAIT, None)
+        return await self._admit_when_room(req, slot_id)
 
-        _ok, failures = can_admit_parallel(req, view)
-        if "slot_ceiling" in failures and view.total_slots is not None:
-            queue = self.slot_queues.queue_for(slot_id)
-            await queue.apply_max_active(view.total_slots)
-            admission = await self._acquire(queue, req.priority)
-            if can_admit_parallel(req, self.view_for(slot_id))[0]:
-                hold_id = self._book(req, slot_id)
-                granted = LaneDecision("parallel", REASON_PARALLEL, f"local:{slot_id}")
-                self.record(granted.reason)
-                return AdmissionPick(queue, admission, granted, None, None, hold_id)
-            await queue.release()
-        self.record(REASON_WAIT)
-        return AdmissionPick(None, None, decision, 429, REASON_WAIT, None)
-
-    async def _admit_parallel(
-        self,
-        req: CapacityRequest,
-        view: CapacityView,
-        slot_id: str,
-        decision: LaneDecision,
+    async def _admit_when_room(
+        self, req: CapacityRequest, slot_id: str
     ) -> AdmissionPick:
+        """Take a place on the slot, then wait a bounded time for tokens and speed.
+
+        The last check and the booking have no ``await`` between them, so two
+        requests cannot both take the same room.
+        """
         queue = self.slot_queues.queue_for(slot_id)
-        if view.total_slots is not None:
-            await queue.apply_max_active(view.total_slots)
+        await queue.apply_max_active(self.view_for(slot_id).total_slots)
         admission = await self._acquire(queue, req.priority)
+        started = time.monotonic()
+        waited = 0.0
+        try:
+            while self.fresh(slot_id):
+                view = self.view_for(slot_id)
+                if can_admit_parallel(req, view)[0]:
+                    break
+                waited = time.monotonic() - started
+                if waited >= self.wait_s or _needs_more_than_a_release(req, view):
+                    await queue.release()
+                    self.record(REASON_WAIT)
+                    refused = LaneDecision("wait", REASON_WAIT, f"local:{slot_id}")
+                    admission = _with_wait(admission, waited)
+                    return AdmissionPick(
+                        None, admission, refused, 429, REASON_WAIT, None
+                    )
+                try:
+                    await asyncio.wait_for(self._changed.wait(), self.wait_s - waited)
+                except asyncio.TimeoutError:
+                    pass
+                waited = time.monotonic() - started
+        except asyncio.CancelledError:
+            await queue.release()
+            raise
         hold_id = self._book(req, slot_id)
-        self.record(decision.reason)
-        return AdmissionPick(queue, admission, decision, None, None, hold_id)
+        granted = LaneDecision("parallel", REASON_PARALLEL, f"local:{slot_id}")
+        self.record(granted.reason)
+        admission = _with_wait(admission, waited)
+        return AdmissionPick(queue, admission, granted, None, None, hold_id)
 
     def _book(self, req: CapacityRequest, slot_id: str) -> int:
         return self.hold(req.prompt_uncached + req.out_est, req.priority, slot_id)
@@ -859,12 +903,19 @@ class CapacityMonitor:
         }
 
     async def run(self) -> None:
-        """Sleep first so a short-lived process never blocks on the first probe."""
+        """Probe on a timer and soon after every finished request.
+
+        Waits first, so a short-lived process never blocks on the first probe.
+        """
+        self._finished = asyncio.Event()
         while not self._stopped:
             try:
-                await asyncio.sleep(self.interval_s)
-            except asyncio.CancelledError:
-                raise
+                await asyncio.wait_for(self._finished.wait(), self.interval_s)
+                # llama-server needs a moment to mark the slot idle.
+                await asyncio.sleep(PROBE_SETTLE_S)
+            except asyncio.TimeoutError:
+                pass
+            self._finished.clear()
             if self._stopped:
                 return
             try:
@@ -888,6 +939,7 @@ class CapacityMonitor:
             if isinstance(slot, dict):
                 await self._poll_slot(slot)
         sleeping = any(obs.is_sleeping for obs in self._obs.values())
+        self._wake_waiters()
         await self._poll_gpus(sleeping)
         self._polls += 1
 
