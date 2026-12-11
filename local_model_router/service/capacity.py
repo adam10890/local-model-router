@@ -469,7 +469,8 @@ def can_admit_parallel(
     """Slot ceiling, unified KV budget, decode floor, and TTFT SLA.
 
     The KV margin and the two speed gates protect running work. On an idle slot
-    waiting changes none of them, so a refusal there would never clear.
+    waiting changes none of them, so a refusal there would never clear. A rate
+    that was never measured is not evidence, so it does not refuse either.
     """
     idle = view.active <= 0 and view.used_tokens <= 0
     failures: list[str] = []
@@ -492,14 +493,12 @@ def can_admit_parallel(
     t_min, ttft_limit = class_limits(req.priority)
     rate = view.decode_tok_s.get(view.active + 1)
     floors = [floor for floor in (t_min, *view.running_floors) if floor is not None]
-    if floors and (rate is None or rate < max(floors)):
+    if floors and rate is not None and rate < max(floors):
         failures.append("decode_floor")
     if ttft_limit is not None and req.prompt_uncached > 0:
         prefill = view.prefill_tok_s.get(view.active + 1)
-        if (
-            prefill is None
-            or prefill <= 0
-            or (req.prompt_uncached / prefill) > ttft_limit
+        if prefill is not None and (
+            prefill <= 0 or (req.prompt_uncached / prefill) > ttft_limit
         ):
             failures.append("ttft")
     return (not failures), tuple(failures)
