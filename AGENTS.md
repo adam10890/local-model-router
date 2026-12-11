@@ -90,6 +90,11 @@ Do not introduce Agent Zero imports or assumptions into this codebase.
 - While a branch is open, new development does not start. A new idea goes into
   the FIFO queue in `docs/future-improvements.md`, which is the only queue; an
   idea that advances one already queued is folded into that entry.
+- Every PR updates the DOX tree. Walk the route from the root to each touched
+  path and bring every `AGENTS.md` on it up to date (ownership, contracts,
+  child index, roadmap). The PR's "DOX" section lists the `AGENTS.md` files
+  it changed; "none" is allowed only with a one-line reason why no contract
+  moved.
 - Agent handoffs between Codex, Claude Code, or humans must name the current
   branch, changed files, verification commands, and unresolved risks.
 - Phase roadmap: (1) ✅ `GET /v1/models` + model aliases; (2) ✅ upstream
