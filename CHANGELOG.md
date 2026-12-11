@@ -71,6 +71,11 @@ All notable changes to this project are documented here.
 
 ### Fixed
 
+- A local request that has no room yet waits up to 120 seconds instead of
+  failing at once with HTTP 429 `capacity:wait`. Every finished request
+  recalculates the free capacity, wakes the waiting requests, and triggers a
+  fresh reading of the server instead of waiting for the 15 second timer.
+  Package version `0.22.4`.
 - A server with several slots runs requests in parallel again. Capacity
   admission refused a second normal or high priority request with HTTP 429
   until decode and prefill rates were measured, and nothing measures them yet.
