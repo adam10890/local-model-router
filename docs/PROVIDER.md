@@ -355,8 +355,10 @@ For the managed Hermes path, keep `slot_chat` infrastructure-only in
 
 Copy `conf/hermes_gpu_profiles.example.yaml` to the ignored local
 `conf/hermes_gpu_profiles.yaml` and replace its paths. That file owns GGUF and
-chat-template paths, llama.cpp load flags, capabilities, configured context,
-and output defaults. Keeping those fields out of the slot prevents two copies
+chat-template paths, llama.cpp load flags, capabilities, and output defaults.
+The example does not pin a context cap. Solo Hermes uses the live pool minus
+the KV margin. A Pi fanout reservation splits that window (ADR-0026). Hermes
+reads `n_ctx` from the router; Imperium does not edit Hermes `config.yaml`. Keeping those fields out of the slot prevents two copies
 of `extra_args` from drifting. The one-time migration may retain one backup of
 the old local fleet config; normal swaps update only process memory and the
 small atomic state file, not YAML or per-swap backups.

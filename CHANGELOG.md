@@ -6,6 +6,13 @@ All notable changes to this project are documented here.
 
 ### Added
 
+- Dynamic context budget (Proposed ADR-0026). Solo Hermes keeps
+  `B(1) = P - M`. `POST /fleet/capacity/reservations` and
+  `DELETE /fleet/capacity/reservations/{group}/{member}` track a Pi fanout
+  group. While reservations are active, `B(N) = (P - M) / N_eff`, and
+  scale-down holds the previous split for `T_cool`. `worker_dispatch.py fanout`
+  isolates each Pi page and releases the reservation when the group finishes.
+  Package version `0.22.0`.
 - Live capacity admission (Proposed ADR-0025). A background poller reads each
   llama-server's `/props` and `/slots`, and `GET /fleet/capacity` reports the
   snapshot, KV budget, EWMA, VRAM alarms, and reason counts. Local work is
@@ -36,6 +43,17 @@ All notable changes to this project are documented here.
 
 ### Changed
 
+- Pi fanout pins the local Imperium provider, strips cloud provider keys from
+  the worker environment, runs pages concurrently, and keeps the reservation
+  TTL longer than the worker timeout. A Hermes request larger than `B(N)`
+  during an active fanout is refused with HTTP 429. Hermes restart runs off
+  the request loop and drains every open request, including ones with no
+  `x-agent-id`.
+- Fixed launch context caps are removed: the 8192 subprocess/docker default,
+  the 32768 calculator fallback and per-slot split, the 262144 planner ceiling
+  and legacy context env aliases, the duplicate utilization ratio, the example
+  GPU `context_size` / `--fit-ctx` pins, and the harness setup `context_length`
+  default. Pi fanout no longer pins the CPU utility model.
 - The fixed local concurrency cap is removed. Per-slot queues take their
   ceiling from live `total_slots`. `scribe` and declared upstream lanes keep
   their own bounds. An unreachable probe does not block the request path.

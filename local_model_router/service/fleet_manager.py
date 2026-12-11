@@ -37,12 +37,14 @@ class AgentIdentity:
     agent_id: str = "anonymous"
     agent_type: str = "custom"
     priority: str = "normal"
+    parallel_group: str = ""
 
     def as_dict(self) -> Dict[str, str]:
         return {
             "agent_id": self.agent_id,
             "agent_type": self.agent_type,
             "priority": self.priority,
+            "parallel_group": self.parallel_group,
         }
 
 
@@ -121,7 +123,13 @@ def identity_from_headers(headers: Any, fallback: Optional[Dict[str, Any]] = Non
     agent_id = pick("x-agent-id", "agent_id", "anonymous") or "anonymous"
     agent_type = pick("x-agent-type", "agent_type", "custom") or "custom"
     priority = normalize_priority(pick("x-priority", "priority", "normal"))
-    return AgentIdentity(agent_id=agent_id, agent_type=agent_type, priority=priority)
+    parallel_group = pick("x-parallel-group", "parallel_group", "")
+    return AgentIdentity(
+        agent_id=agent_id,
+        agent_type=agent_type,
+        priority=priority,
+        parallel_group=parallel_group,
+    )
 
 
 class FleetStore:
@@ -411,6 +419,30 @@ class FleetStore:
             )
         self._maybe_prune()
         return request_id
+
+    def open_request_count(self, agent_id: str) -> int:
+        """In-flight requests for one ``x-agent-id``. Terminal rows are excluded."""
+        with self._db() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM requests
+                WHERE agent_id = ?
+                  AND status NOT IN ('completed', 'failed', 'rejected')
+                """,
+                (agent_id,),
+            ).fetchone()
+        return int(row["n"] if row else 0)
+
+    def open_request_count_all(self) -> int:
+        """Every in-flight request. Hermes often omits ``x-agent-id``."""
+        with self._db() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM requests
+                WHERE status NOT IN ('completed', 'failed', 'rejected')
+                """
+            ).fetchone()
+        return int(row["n"] if row else 0)
 
     def update_request(
         self,

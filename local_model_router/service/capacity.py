@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -61,6 +62,157 @@ def class_limits(priority: str) -> tuple[Optional[float], Optional[float]]:
 def kv_margin(pool_tokens: float) -> float:
     """Reserved KV tokens: ``M = max(5% * P, 4096)``."""
     return max(float(pool_tokens) * KV_MARGIN_RATIO, float(KV_MARGIN_FLOOR))
+
+
+def scale_down_cooldown_s() -> float:
+    """Hold a larger fanout split: ``T_cool = max(2 * POLL_INTERVAL_S, 30s)``."""
+    return max(2.0 * POLL_INTERVAL_S, 30.0)
+
+
+def context_budget(pool_tokens: float, n_eff: int) -> int:
+    """``B(N) = (P - M) / N_eff``.
+
+    ``N_eff`` is 1 when no Pi fanout reservation is active, so solo Hermes
+    receives the full window ``P - M``.
+    """
+    usable = float(pool_tokens) - kv_margin(pool_tokens)
+    if usable <= 0:
+        return 0
+    return int(usable // max(1, int(n_eff)))
+
+
+_RESERVATION_NAME = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+_MAX_RESERVATION_TTL_S = 86400.0
+_MAX_RESERVATION_MEMBERS = 64
+
+
+@dataclass
+class Reservation:
+    group: str
+    member: str
+    expires_at: float
+    agent_id: str = ""
+
+
+class ReservationBook:
+    """Pi fanout members. Expired rows drop out on the next read.
+
+    Scale-up applies immediately. Scale-down keeps the previous ``N_eff``
+    for ``T_cool`` so the split does not thrash. Dropping to zero reservations
+    returns solo ``N_eff = 1`` immediately.
+    """
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        cooldown_s: Optional[float] = None,
+    ) -> None:
+        self._clock = clock
+        self.cooldown_s = scale_down_cooldown_s() if cooldown_s is None else float(cooldown_s)
+        self._items: dict[tuple[str, str], Reservation] = {}
+        self._peak = 1
+        self._cool_until = 0.0
+
+    def _now(self, now: Optional[float]) -> float:
+        return self._clock() if now is None else float(now)
+
+    def _live(self, now: float) -> list[Reservation]:
+        dead = [key for key, item in self._items.items() if item.expires_at <= now]
+        for key in dead:
+            del self._items[key]
+        return list(self._items.values())
+
+    def _apply_n_eff(self, active: int, now: float) -> int:
+        if active <= 0:
+            self._peak = 1
+            self._cool_until = 0.0
+            return 1
+        if active >= self._peak:
+            self._peak = active
+            self._cool_until = 0.0
+            return active
+        if self._cool_until <= now:
+            if self._cool_until == 0.0:
+                self._cool_until = now + self.cooldown_s
+                return self._peak
+            self._peak = active
+            self._cool_until = 0.0
+            return active
+        return self._peak
+
+    def census(self, now: Optional[float] = None) -> tuple[int, int, bool]:
+        """Active reservations, ``N_eff``, and whether scale-down is cooling."""
+        moment = self._now(now)
+        active = len(self._live(moment))
+        n_eff = self._apply_n_eff(active, moment)
+        cooling = active > 0 and n_eff > active
+        return active, n_eff, cooling
+
+    def active_count(self, now: Optional[float] = None) -> int:
+        return self.census(now)[0]
+
+    def n_eff(self, now: Optional[float] = None) -> int:
+        return self.census(now)[1]
+
+    def reserve(
+        self,
+        group: str,
+        members: Any,
+        ttl_s: Any,
+        *,
+        agent_id: str = "",
+        now: Optional[float] = None,
+    ) -> dict[str, Any]:
+        if not isinstance(group, str) or not _RESERVATION_NAME.fullmatch(group):
+            raise ValueError("invalid_group")
+        if not isinstance(members, list) or not members:
+            raise ValueError("members_required")
+        if len(members) > _MAX_RESERVATION_MEMBERS:
+            raise ValueError("too_many_members")
+        names: list[str] = []
+        for member in members:
+            if not isinstance(member, str) or not _RESERVATION_NAME.fullmatch(member):
+                raise ValueError("invalid_member")
+            if member not in names:
+                names.append(member)
+        try:
+            ttl = float(ttl_s)
+        except (TypeError, ValueError):
+            raise ValueError("invalid_ttl") from None
+        if not (ttl > 0 and ttl <= _MAX_RESERVATION_TTL_S):
+            raise ValueError("invalid_ttl")
+        moment = self._now(now)
+        self._live(moment)
+        expires = moment + ttl
+        owner = str(agent_id or "")
+        for member in names:
+            self._items[(group, member)] = Reservation(group, member, expires, owner)
+        active, n_eff, cooling = self.census(moment)
+        return {
+            "group": group,
+            "members": names,
+            "ttl_seconds": ttl,
+            "active_reservations": active,
+            "n_eff": n_eff,
+            "cooling": cooling,
+        }
+
+    def release(self, group: str, member: str, now: Optional[float] = None) -> bool:
+        if not isinstance(group, str) or not _RESERVATION_NAME.fullmatch(group):
+            raise ValueError("invalid_group")
+        if not isinstance(member, str) or not _RESERVATION_NAME.fullmatch(member):
+            raise ValueError("invalid_member")
+        moment = self._now(now)
+        self._live(moment)
+        return self._items.pop((group, member), None) is not None
+
+    def rows(self, now: Optional[float] = None) -> list[dict[str, Any]]:
+        moment = self._now(now)
+        return [
+            {"group": item.group, "member": item.member, "agent_id": item.agent_id}
+            for item in self._live(moment)
+        ]
 
 
 def swap_hold_seconds(t_swap_s: Optional[float]) -> float:
@@ -173,6 +325,7 @@ class CapacityView:
     cpu_margin_s: float = CPU_TIME_MARGIN_S
     cpu_slot_id: str = "utility_cpu"
     slot_id: str = ""
+    n_eff: int = 1
 
 
 @dataclass(frozen=True)
@@ -327,6 +480,8 @@ def can_admit_parallel(
         need = req.prompt_uncached + req.out_est
         if view.pool_tokens - view.used_tokens - margin < need:
             failures.append("kv_budget")
+        elif view.n_eff > 1 and need > context_budget(view.pool_tokens, view.n_eff):
+            failures.append("kv_budget")
     t_min, ttft_limit = class_limits(req.priority)
     rate = view.decode_tok_s.get(view.active + 1)
     floors = [floor for floor in (t_min, *view.running_floors) if floor is not None]
@@ -455,6 +610,7 @@ class CapacityMonitor:
         self._poll_error: Optional[str] = None
         self._polls = 0
         self._stopped = False
+        self.reservations = ReservationBook()
 
     @property
     def used_tokens(self) -> int:
@@ -546,6 +702,7 @@ class CapacityMonitor:
             else self.cpu_service.value,
             cpu_slot_id="utility_cpu" if cpu is None else cpu.slot_id,
             slot_id=slot_id,
+            n_eff=self.reservations.n_eff(),
         )
 
     def choose(
@@ -613,6 +770,13 @@ class CapacityMonitor:
             exc.queue = queue  # type: ignore[attr-defined]
             raise
 
+    def _primary_pool(self) -> Optional[int]:
+        primary = next((obs for obs in self._obs.values() if obs.role == "chat"), None)
+        return None if primary is None else primary.n_ctx
+
+    def context_budget_tokens(self) -> Optional[int]:
+        return self.snapshot()["context_budget"]["budget_tokens"]
+
     def snapshot(self) -> dict[str, Any]:
         slots: dict[str, Any] = {}
         for slot_id, obs in self._obs.items():
@@ -630,8 +794,10 @@ class CapacityMonitor:
                 "is_sleeping": obs.is_sleeping,
                 "error": obs.error,
             }
-        primary = next((obs for obs in self._obs.values() if obs.role == "chat"), None)
-        pool = None if primary is None else primary.n_ctx
+        pool = self._primary_pool()
+        active, n_eff, cooling = self.reservations.census()
+        margin = None if pool is None else kv_margin(pool)
+        budget = None if pool is None else context_budget(pool, n_eff)
         queues = {
             name: {"mode": "bounded", **queue.snapshot()}
             for name, queue in self.slot_queues.items()
@@ -642,8 +808,18 @@ class CapacityMonitor:
             "kv": {
                 "used_tokens": self.used_tokens,
                 "pool_tokens": pool,
-                "margin_tokens": None if pool is None else kv_margin(pool),
+                "margin_tokens": margin,
             },
+            "context_budget": {
+                "pool_tokens": pool,
+                "margin_tokens": margin,
+                "active_reservations": active,
+                "n_eff": n_eff,
+                "budget_tokens": budget,
+                "scale_down_cooldown_s": self.reservations.cooldown_s,
+                "cooling": cooling,
+            },
+            "reservations": self.reservations.rows(),
             "ewma": {
                 "decode": {
                     str(k): value for k, value in sorted(self.decode.mapping().items())
