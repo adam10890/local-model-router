@@ -6,6 +6,11 @@ All notable changes to this project are documented here.
 
 ### Added
 
+- Reply speed is measured per slot. The router reads llama-server `timings`
+  from each finished local reply, streamed or not, and `GET /fleet/capacity`
+  shows reading and writing tok/s by the number of parallel requests under
+  `speed`. The admission speed checks do not use it yet. Package version
+  `0.22.6`.
 - Dynamic context budget (Proposed ADR-0026). Solo Hermes keeps
   `B(1) = P - M`. `POST /fleet/capacity/reservations` and
   `DELETE /fleet/capacity/reservations/{group}/{member}` track a Pi fanout

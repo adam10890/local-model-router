@@ -882,5 +882,26 @@ def _monitor(slots, fetch=None, gpus=None) -> CapacityMonitor:
     )
 
 
+def test_reply_speed_is_measured_per_slot_and_not_enforced():
+    monitor = _monitor([])
+    monitor.seed_slot("slot_chat", total_slots=3, n_ctx=131_072, role="chat")
+    first = monitor.hold(1000, "normal", "slot_chat")
+    monitor.hold(1000, "normal", "slot_chat")
+    timings = {"prompt_n": 3000, "prompt_per_second": 3400.0, "predicted_n": 200, "predicted_per_second": 110.0}
+    monitor.observe_timings("slot_chat", timings)
+    monitor.release(first)
+    # Too few tokens to be a fair sample: a 13-token prompt read at 37 tok/s.
+    monitor.observe_timings("slot_chat", {"prompt_n": 13, "prompt_per_second": 37.0, "predicted_n": 5, "predicted_per_second": 9.0})
+    monitor.observe_timings("utility_cpu", {"prompt_n": 3000, "prompt_per_second": 100.0, "predicted_n": 64, "predicted_per_second": 11.0})
+    monitor.observe_timings("slot_chat", {"prompt_n": "x", "predicted_per_second": None})
+
+    speed = monitor.snapshot()["speed"]
+    assert speed["slot_chat"] == {"decode_tok_s": {"2": 110.0}, "prefill_tok_s": {"2": 3400.0}}
+    assert speed["utility_cpu"] == {"decode_tok_s": {"1": 11.0}, "prefill_tok_s": {"1": 100.0}}
+    # Measuring must not turn on the speed checks (work plan step 3).
+    view = monitor.view_for("slot_chat")
+    assert view.decode_tok_s == {} and view.prefill_tok_s == {}
+
+
 async def _async_ok():
     return {"ok": True}

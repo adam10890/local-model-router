@@ -25,7 +25,7 @@ A background poller, off the request path, reads `/props` (`total_slots`, `n_ctx
 3. Decode rate `r(k+1)` is at least the incoming class floor and at least the floor of every running request.
 4. `TTFT = prompt_uncached / pp(k+1)` is within the class SLA.
 
-Class defaults: `high` is 40 tok/s and 4s TTFT, `normal` is 20 tok/s and 10s TTFT, `low` has no floor. A rate that has not been measured does not fail checks 3 or 4: nothing feeds `r` or `pp` yet, so failing them kept every multi-slot server to one request at a time. Live `total_slots` and the KV budget still bound parallel work, and the speed checks start to apply once rates are measured.
+Class defaults: `high` is 40 tok/s and 4s TTFT, `normal` is 20 tok/s and 10s TTFT, `low` has no floor. A rate that has not been measured does not fail checks 3 or 4. Rates are measured per slot from llama-server `timings` and shown in `GET /fleet/capacity`, but checks 3 and 4 do not use them until the floors are set from that data.
 
 Checks 2, 3 and 4 protect running work, so they apply only when `k > 0` or `U > 0`. On an idle slot waiting changes none of them, and refusing there would refuse forever: the packaged 4096-token window equals `M`, and an unmeasured rate stays unmeasured. A prompt that does not fit gets llama-server's own error. The ADR-0026 fanout share still applies to an idle slot. `k` is the larger of the last `/slots` count and the router's own open holds on that slot, and releasing a hold lowers the polled count until the next probe. A slot counts as active from `is_processing`, never from `id_task`, which an idle llama-server slot keeps from its last task.
 
@@ -59,3 +59,4 @@ Neutral / follow-up: confirm with `tests/test_capacity_admission.py` and `python
 | 0.3 | 2026-12-11 | Adam, agent | An unmeasured rate no longer refuses parallel work |
 | 0.4 | 2026-12-11 | Adam, agent | Requests wait up to 120s for room; a finished request triggers a probe |
 | 0.5 | 2026-12-11 | Adam, agent | Book the forwarded output limit, tool definitions, and non-Latin text |
+| 0.6 | 2026-12-11 | Adam, agent | Measure reply speed per slot; checks 3 and 4 still ignore it |

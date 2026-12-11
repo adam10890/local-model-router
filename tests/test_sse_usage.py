@@ -60,6 +60,7 @@ def test_sse_usage_extractor_handles_split_chunks_crlf_and_bounds():
     extractor.finish()
 
     assert extractor.usage() == {"prompt_tokens": 14, "completion_tokens": 9}
+    assert extractor.timings() == {}
     assert extractor._buffer == bytearray()  # noqa: SLF001
 
 
@@ -100,7 +101,11 @@ global:
     class FakeContent:
         async def iter_chunked(self, _n):
             yield b'data: {"id":"1","choices":[{"delta":{"content":"hi"}}]}\n\n'
-            yield b'data: {"id":"1","choices":[],"usage":{"prompt_tokens":21,"completion_tokens":7}}\n\ndata: [DONE]\n\n'
+            yield (
+                b'data: {"id":"1","choices":[],"usage":{"prompt_tokens":21,"completion_tokens":7},'
+                b'"timings":{"prompt_n":900,"prompt_per_second":3000.5,"predicted_n":40,"predicted_per_second":120.5}}'
+                b"\n\ndata: [DONE]\n\n"
+            )
 
     class FakeResponse:
         status = 200
@@ -139,6 +144,8 @@ global:
         # The router asked for usage, so the client must not see that chunk.
         assert '"usage"' not in resp.text
         assert '"content":"hi"' in resp.text
+        speed = client.get("/fleet/capacity").json()["speed"]["slot_chat"]
+        assert speed == {"decode_tok_s": {"1": 120.5}, "prefill_tok_s": {"1": 3000.5}}
 
     assert "stream_options" not in request_body
     assert sent_payloads[0]["stream_options"] == {"include_usage": True}
