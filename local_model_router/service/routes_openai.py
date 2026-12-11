@@ -46,7 +46,7 @@ from .context import (
     _upstream_error_text,
     resolve_app_hook,
 )
-from .capacity import CapacityRequest
+from .capacity import CapacityRequest, context_budget
 from .fleet_manager import FleetQueue, QueueFull, identity_from_headers
 from .hermes_model_watcher import (
     describe_hermes_profile,
@@ -64,12 +64,32 @@ _CLIENT_INPUT_ERROR_CODES = frozenset({
 })
 
 
-def _output_estimate(body: Dict[str, Any]) -> int:
-    raw = body.get("max_completion_tokens", body.get("max_tokens", 256))
+MIN_OUTPUT_ESTIMATE = 256
+UNLIMITED_OUTPUT_ESTIMATE = 2048
+
+
+def _output_estimate(
+    ctx: RouterContext, body: Dict[str, Any], slot_id: str, model: str, prompt: int
+) -> int:
+    """Output tokens to book: the client's limit, else the default the router forwards."""
+    limits = [body.get("max_completion_tokens"), body.get("max_tokens")]
+    raw = next((value for value in limits if value is not None), None)
+    default = None
+    if raw is None and ctx.gpu_cfg is not None and slot_id == ctx.gpu_cfg.slot_id:
+        loaded = ctx.hermes_watcher.loaded if ctx.hermes_watcher is not None else None
+        default = ctx.gpu_cfg.default_max_tokens(loaded or model)
     try:
-        return max(0, int(raw))
+        if raw is not None and int(raw) > 0:
+            return int(raw)
     except (TypeError, ValueError):
-        return 256
+        pass
+    estimate = default or UNLIMITED_OUTPUT_ESTIMATE
+    view = ctx.capacity.view_for(slot_id)
+    if view.pool_tokens is not None:
+        # A guess must not refuse a request that would fit without it.
+        room = context_budget(view.pool_tokens, view.n_eff) - prompt
+        estimate = max(MIN_OUTPUT_ESTIMATE, min(estimate, room))
+    return estimate
 
 
 def _other_gpu_profile(ctx: RouterContext, model: str) -> bool:
@@ -93,10 +113,10 @@ def _capacity_request(
     model: str,
 ) -> CapacityRequest:
     needs = required_capabilities_from_chat_body(body, role=role)
-    prompt = needs.estimated_tokens or _estimate_prompt_tokens(body)
+    prompt = int(needs.estimated_tokens or _estimate_prompt_tokens(body) or 0)
     return CapacityRequest(
-        prompt_uncached=int(prompt or 0),
-        out_est=_output_estimate(body),
+        prompt_uncached=prompt,
+        out_est=_output_estimate(ctx, body, slot_id, model, prompt),
         priority=priority,
         role=role or "chat",
         pinned=pinned,

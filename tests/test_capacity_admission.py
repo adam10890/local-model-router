@@ -20,6 +20,7 @@ from local_model_router.service.capacity import (
     Ewma,
     can_admit_parallel,
     choose_lane,
+    context_budget,
     kv_margin,
     parse_props,
     parse_slot_census,
@@ -643,6 +644,71 @@ def test_choose_lane_three_ways_and_the_guards():
         ).reason
         == "capacity:wait"
     )
+
+
+def _sized(body, *, pool=131_072, members=(), default=16_384):
+    """The request size that the chat route books for ``body``."""
+    from types import SimpleNamespace
+
+    from local_model_router.service.routes_openai import _capacity_request
+
+    monitor = _monitor([])
+    monitor.seed_slot("slot_chat", total_slots=3, n_ctx=pool, role="chat")
+    if members:
+        monitor.reservations.reserve("pi", list(members), 600)
+    gpu = SimpleNamespace(
+        slot_id="slot_chat",
+        default_max_tokens=lambda model: default,
+        profile_for_model=lambda model: None,
+    )
+    ctx = SimpleNamespace(capacity=monitor, gpu_cfg=gpu, hermes_watcher=None)
+    body = {"messages": [{"role": "user", "content": "hi"}], **body}
+    return _capacity_request(
+        ctx,
+        body,
+        priority="normal",
+        role="chat",
+        pinned=True,
+        harness_id="hermes",
+        slot_id="slot_chat",
+        model="local",
+    )
+
+
+def test_output_estimate_follows_the_limit_that_is_forwarded():
+    assert _sized({"max_tokens": 700}).out_est == 700
+    assert _sized({"max_completion_tokens": 900, "max_tokens": 5}).out_est == 900
+    # No usable limit: the router forwards the profile default, so book that.
+    for body in ({}, {"max_tokens": None}, {"max_completion_tokens": None}):
+        assert _sized(body).out_est == 16_384
+    assert _sized({"max_tokens": -1}).out_est == 2_048
+    assert _sized({}, default=None).out_est == 2_048
+
+
+def test_default_output_estimate_never_causes_a_refusal_by_itself():
+    # 8 workers share the window: 16,384 would be over every worker's share.
+    shared = _sized({}, members="abcdefgh")
+    need = shared.prompt_uncached + shared.out_est
+    assert need <= context_budget(131_072, 8)
+    # The packaged 4096-token window has no budget after the margin.
+    assert _sized({}, pool=4_096).out_est == 256
+
+
+def test_prompt_estimate_counts_tools_and_hebrew():
+    from local_model_router.service.context import _estimate_prompt_tokens as count
+
+    def body(text, **extra):
+        return {"messages": [{"role": "user", "content": text}], **extra}
+
+    english = count(body("a" * 600))
+    assert english == 200
+    # Measured on Qwen4: Hebrew is about 2.1 characters per token.
+    assert count(body("\u05d0" * 600)) == 300
+    tool = {"type": "function", "function": {"name": "f", "description": "d" * 3000}}
+    assert count(body("a" * 600, tools=[tool])) > english + 1000
+    call = {"id": "1", "function": {"name": "f", "arguments": "x" * 3000}}
+    history = {"messages": [{"role": "assistant", "content": None, "tool_calls": [call]}]}
+    assert count(history) > 1000
 
 
 def test_capacity_request_has_no_task_or_agent_state():
