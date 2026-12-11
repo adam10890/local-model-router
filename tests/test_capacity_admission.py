@@ -155,9 +155,24 @@ def test_idle_slot_admits_without_speed_evidence_but_keeps_hard_limits():
     busy = _view(active=1, decode_tok_s={}, prefill_tok_s={})
     assert can_admit_parallel(_req(), busy) == (False, ("decode_floor", "ttft"))
 
-    # Waiting cannot fix speed, but these limits are real even when idle.
+    # The packaged default window equals the KV margin, so the margin cannot apply.
+    packaged = _view(total_slots=1, pool_tokens=4_096)
+    assert can_admit_parallel(_req(out_est=512), packaged) == (True, ())
+    # An oversized prompt gets llama-server's own error, not an endless "retry".
+    assert can_admit_parallel(_req(prompt_uncached=99_000), _view())[0] is True
+
+    # These limits are real even when idle.
     assert "sleeping" in can_admit_parallel(_req(), _view(is_sleeping=True))[1]
-    assert "kv_budget" in can_admit_parallel(_req(prompt_uncached=99_000), _view())[1]
+    fanout = _view(n_eff=3)
+    assert "kv_budget" in can_admit_parallel(_req(prompt_uncached=50_000), fanout)[1]
+
+
+def test_census_ignores_the_last_task_id_of_an_idle_slot():
+    """Row shape from a live llama-server b13034: idle slots keep ``id_task``."""
+    idle = {"id": 0, "id_task": 87786, "is_processing": False, "next_token": [{}]}
+    busy = {**idle, "id": 1, "is_processing": True}
+    assert parse_slot_census([idle, idle, idle]) == {"active": 0, "decoding": 0}
+    assert parse_slot_census([idle, busy]) == {"active": 1, "decoding": 1}
 
 
 def test_unmeasured_single_slot_serves_sequential_and_queued_requests():

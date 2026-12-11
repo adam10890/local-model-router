@@ -407,12 +407,11 @@ def parse_props(payload: Any) -> Optional[dict[str, Any]]:
 
 
 def _row_active(row: Mapping[str, Any]) -> bool:
-    if row.get("is_processing") is True:
-        return True
-    if row.get("state") in _BUSY_STATES:
-        return True
-    task = row.get("id_task")
-    return isinstance(task, int) and not isinstance(task, bool) and task > 0
+    # Not ``id_task``: an idle llama-server slot keeps the id of its last task.
+    processing = row.get("is_processing")
+    if isinstance(processing, bool):
+        return processing
+    return row.get("state") in _BUSY_STATES
 
 
 def _row_decoding(row: Mapping[str, Any]) -> bool:
@@ -469,24 +468,26 @@ def can_admit_parallel(
 ) -> tuple[bool, tuple[str, ...]]:
     """Slot ceiling, unified KV budget, decode floor, and TTFT SLA.
 
-    The two speed gates apply only next to running work. On an idle slot there
-    is nothing to protect and waiting cannot make the model faster.
+    The KV margin and the two speed gates protect running work. On an idle slot
+    waiting changes none of them, so a refusal there would never clear.
     """
+    idle = view.active <= 0 and view.used_tokens <= 0
     failures: list[str] = []
     if view.is_sleeping:
         failures.append("sleeping")
     if view.total_slots is None or view.active >= view.total_slots:
         failures.append("slot_ceiling")
     if view.pool_tokens is None:
-        failures.append("kv_budget")
+        if not idle:
+            failures.append("kv_budget")
     else:
         margin = kv_margin(view.pool_tokens)
         need = req.prompt_uncached + req.out_est
-        if view.pool_tokens - view.used_tokens - margin < need:
+        if not idle and view.pool_tokens - view.used_tokens - margin < need:
             failures.append("kv_budget")
         elif view.n_eff > 1 and need > context_budget(view.pool_tokens, view.n_eff):
             failures.append("kv_budget")
-    if view.active <= 0:
+    if idle:
         return (not failures), tuple(failures)
     t_min, ttft_limit = class_limits(req.priority)
     rate = view.decode_tok_s.get(view.active + 1)

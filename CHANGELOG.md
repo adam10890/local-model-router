@@ -71,10 +71,12 @@ All notable changes to this project are documented here.
 
 ### Fixed
 
-- An idle local slot accepts normal and high priority chat again. Capacity
-  admission returned HTTP 429 `capacity:wait` until a decode and prefill rate
-  was measured, and nothing in the router measures them yet. The speed checks
-  now apply only next to running work, a request that waited for a single slot
+- An idle local slot accepts chat again instead of returning HTTP 429
+  `capacity:wait`. The slot census read `id_task`, which llama-server keeps on
+  idle slots, so a slot that had served one request counted as busy forever.
+  The KV margin used up the packaged 4096-token window, and the speed checks
+  needed rates that nothing measures yet. The margin and speed checks now apply
+  only next to running work, a request that waited for a single slot
   is no longer refused on an old slot count, and token holds count only against
   their own slot. Package version `0.22.2`.
 - Hermes no longer loses its pinned model after Agent Zero, Studio, or a

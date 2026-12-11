@@ -27,7 +27,7 @@ A background poller, off the request path, reads `/props` (`total_slots`, `n_ctx
 
 Class defaults: `high` is 40 tok/s and 4s TTFT, `normal` is 20 tok/s and 10s TTFT, `low` has no floor. Missing measurements fail a check that has a floor. `low` with no running floor does not.
 
-Checks 3 and 4 apply only when `k > 0`. They protect running work, and on an idle slot waiting cannot make the model faster, so refusing there would refuse forever. `k` is the larger of the last `/slots` count and the router's own open holds on that slot, and releasing a hold lowers the polled count until the next probe.
+Checks 2, 3 and 4 protect running work, so they apply only when `k > 0` or `U > 0`. On an idle slot waiting changes none of them, and refusing there would refuse forever: the packaged 4096-token window equals `M`, and an unmeasured rate stays unmeasured. A prompt that does not fit gets llama-server's own error. The ADR-0026 fanout share still applies to an idle slot. `k` is the larger of the last `/slots` count and the router's own open holds on that slot, and releasing a hold lowers the polled count until the next probe. A slot counts as active from `is_processing`, never from `id_task`, which an idle llama-server slot keeps from its last task.
 
 `choose_lane` is pure and sees only compute facts (token counts, class, role, pin, capabilities, timing). It does not read or write task or agent state.
 
@@ -53,4 +53,4 @@ Neutral / follow-up: confirm with `tests/test_capacity_admission.py` and `python
 | Version | Date | Author | Change |
 |---|---|---|---|
 | 0.1 | 2026-12-10 | agent | Initial proposal |
-| 0.2 | 2026-12-11 | agent | Idle slots skip the speed checks; `k` and `U` are per slot |
+| 0.2 | 2026-12-11 | agent | Idle slots skip checks 2-4; `k` and `U` are per slot; the census ignores `id_task` |
