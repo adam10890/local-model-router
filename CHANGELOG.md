@@ -6,6 +6,18 @@ All notable changes to this project are documented here.
 
 ### Added
 
+- Dynamic context budget (Proposed ADR-0026). Solo Hermes keeps
+  `B(1) = P - M`. `POST /fleet/capacity/reservations` and
+  `DELETE /fleet/capacity/reservations/{group}/{member}` track a Pi fanout
+  group. While reservations are active, `B(N) = (P - M) / N_eff`, and
+  scale-down holds the previous split for `T_cool`. `worker_dispatch.py fanout`
+  isolates each Pi page and releases the reservation when the group finishes.
+  Package version `0.22.0`.
+- Live capacity admission (Proposed ADR-0025). A background poller reads each
+  llama-server's `/props` and `/slots`, and `GET /fleet/capacity` reports the
+  snapshot, KV budget, EWMA, VRAM alarms, and reason counts. Local work is
+  queued per slot. The three explainable lanes are `capacity:parallel`,
+  `capacity:cpu_overflow`, and `capacity:swap`. Package version `0.21.0`.
 - Hermes GPU profiles carry optional `reasoning_default` (`off` / `low` /
   `medium` / `high`, default `off`) and `reasoning_efforts`. The built-in map
   sends llama.cpp `chat_template_kwargs.enable_thinking` plus a thinking
@@ -31,6 +43,20 @@ All notable changes to this project are documented here.
 
 ### Changed
 
+- Pi fanout pins the local Imperium provider, strips cloud provider keys from
+  the worker environment, runs pages concurrently, and keeps the reservation
+  TTL longer than the worker timeout. A Hermes request larger than `B(N)`
+  during an active fanout is refused with HTTP 429. Hermes restart runs off
+  the request loop and drains every open request, including ones with no
+  `x-agent-id`.
+- Fixed launch context caps are removed: the 8192 subprocess/docker default,
+  the 32768 calculator fallback and per-slot split, the 262144 planner ceiling
+  and legacy context env aliases, the duplicate utilization ratio, the example
+  GPU `context_size` / `--fit-ctx` pins, and the harness setup `context_length`
+  default. Pi fanout no longer pins the CPU utility model.
+- The fixed local concurrency cap is removed. Per-slot queues take their
+  ceiling from live `total_slots`. `scribe` and declared upstream lanes keep
+  their own bounds. An unreachable probe does not block the request path.
 - The committed `pi` harness now pins `slot_chat` instead of `utility_cpu`.
 - Managed Windows `llama.cpp` runtime pin updated to `b12359`, the rolling binary
   build corresponding to upstream `llama.cpp` `v1.0.0` (CUDA 12.4 assets, driver
@@ -45,6 +71,11 @@ All notable changes to this project are documented here.
 
 ### Fixed
 
+- Hermes no longer loses its pinned model after Agent Zero, Studio, or a
+  fleet-mode change returns the GPU slot to it. The restored pin can be a
+  profile name such as `local`; slot rows now carry the loaded
+  `hermes_gpu_profile`, so the name resolves instead of returning
+  `harness_model_unavailable` until a restart. Package version `0.22.1`.
 - Stop attribution and Windows installer recovery hardening (Herdr P05 and P10;
   R34, R46, R47, R48, R51):
   - `SetupEngine`, `POST /setup/cancel`, `POST /fleet/prepare-shutdown`, and

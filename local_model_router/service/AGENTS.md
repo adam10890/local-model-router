@@ -33,7 +33,12 @@ point: `__main__.py` (`python -m local_model_router`).
   `conf/triggers.yaml` policy (`GET /fleet/triggers`, `POST /fleet/triggers/event`).
 - `routing_intent.py` owns the Agent Client Contract schema and policy.
 - `observer.py` owns read-only fleet views; it never mutates state.
-- `fleet_manager.py` owns agent identity, bounded admission, SQLite state.
+- `fleet_manager.py` owns agent identity, per-slot admission queues, SQLite state.
+- `capacity.py` owns the live llama-server capacity poller, EWMA trackers,
+  Pi fanout context reservations, and the pure parallel / CPU-overflow /
+  GPU-swap decision.
+- `hermes_sync.py` owns the optional Hermes restart when the published
+  context pool changes. It does not edit Hermes config files.
 - `fleet_control.py` owns the opt-in start/stop facade over
   `helpers/llama_cpp_manager.BackendManager`.
 - `readiness.py` turns setup, runtime, model, and fleet state into the stable
@@ -108,9 +113,23 @@ point: `__main__.py` (`python -m local_model_router`).
   admission when `local_only` or `privacy_mode: local_only` is requested.
 - Requests resolved to a local slot with role `scribe` use `local:scribe`, with
   independent `A0_FLEET_SCRIBE_MAX_ACTIVE` / `A0_FLEET_SCRIBE_MAX_QUEUE` limits
-  (defaults 1 / 4). Other local targets use `local`; client identity and requested
-  role cannot select a lane. Queue isolation does not reserve CPU/GPU resources
-  or preempt running work. `/fleet/status` exposes both queues.
+  (defaults 1 / 4). Other local targets use a per-slot queue `local:<slot_id>`
+  whose concurrency ceiling is that server's live `total_slots`. Until the
+  first successful probe the slot queue does not invent a ceiling, so an
+  unreachable server does not block the request path. Client identity and
+  requested role cannot select a lane. `scribe` keeps its dedicated queue.
+  A pinned harness never moves to CPU. `/fleet/status` exposes the queues.
+  `GET /fleet/capacity` exposes the live snapshot, KV budget, context
+  budget, and reason counts (`capacity:parallel`, `capacity:swap`,
+  `capacity:cpu_overflow`). `POST /fleet/capacity/reservations` reserves a
+  Pi fanout group. `DELETE /fleet/capacity/reservations/{group}/{member}`
+  releases one member; expired reservations drop out without a delete.
+  `B(N) = (P - M) / N_eff` with `N_eff = max(active reservations, 1)`.
+  Zero reservations means solo Hermes and `B(1) = P - M`. Scale-down holds
+  the previous `N_eff` for `T_cool = max(2 * POLL_INTERVAL_S, 30s)`.
+  `x-parallel-group` is read next to `x-agent-id`. `sleep_idle_seconds` is
+  off unless it is greater than `active_window_seconds` (900). The GPU hot
+  path stays `-np 3`, `--kv-unified`, and `--cache-idle-slots`.
 - `GET /fleet/status` `compute.console_input_age_ms` is the elapsed milliseconds
   since the last input in the active Windows console session. `0` is a verified
   reading. `null` means the session or measurement could not be verified. The
@@ -195,6 +214,8 @@ point: `__main__.py` (`python -m local_model_router`).
   the hot-swapped GPU slot (`slot_chat`). Agent Zero inference automatically
   shifts `hermes/default` to `utility_cpu` (with in-flight request counting and
   bounded idle-TTL restore) without persisting transient pins to disk.
+  The restore may pin a GPU profile name (`local`), so `publish_hermes_gpu`
+  publishes `hermes_gpu_profile` and `/slots` rows carry the loaded profile.
 - Default posture stays: no Docker socket, no container lifecycle.
   No prompt logging ever.
 - Public binds without auth must keep refusing to start.

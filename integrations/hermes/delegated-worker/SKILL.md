@@ -1,6 +1,6 @@
 ---
 name: delegated-worker
-version: 0.2.0
+version: 0.3.0
 description: >
   Dispatch multi-step coding/research/debug work from chat to a privacy-gated background CLI worker (local Pi by default; Claude/Codex only after the disclosure gate), tracked in maakav (personal task tracker) and Pen & Paper.
 tags: [workers, delegation, privacy, pnp, commitments]
@@ -52,4 +52,12 @@ Environment variables (all optional unless noted):
 - `SCRIBE_URL`: Scribe harness endpoint (default `http://127.0.0.1:9000/harnesses/scribe/v1/chat/completions`).
 - `IMPERIUM_API_KEY`: bearer key for the router, if it requires authentication. Never write it into a file.
 
-Files: `scripts/worker_dispatch.py` (launch, status, list-jobs), `scripts/scribe_sink.py` (PnP work page, brief packing, outcome recording). Tests: `python -m unittest discover -s tests -v` from this folder. The tests are hermetic: they use `tests/fake_pnp.py`, `tests/fake_worker.py` and `tests/fake_maakav.py`.
+Parallel Pi work uses `fanout`. It reserves a shared context budget, gives every page its own `PI_CODING_AGENT_DIR`, and releases the reservation when the group finishes. Solo Hermes is unchanged: with no reservation it keeps the full window.
+
+```
+python <skill-dir>/scripts/worker_dispatch.py fanout --group <job> --pages a,b,c
+```
+
+Each worker runs `pi -p --no-session -ne --tools read,edit,write,bash --append-system-prompt sys.md @brief.md` against `http://127.0.0.1:9000/harnesses/pi/v1` with `x-agent-id` and `x-parallel-group`. `contextWindow` is the budget returned by the reservation. Outcomes go to Pen & Paper. Do not pin Pi at the CPU utility model.
+
+Files: `scripts/worker_dispatch.py` (launch, fanout, status, list-jobs), `scripts/scribe_sink.py` (PnP work page, brief packing, outcome recording). Tests: `python -m unittest discover -s tests -v` from this folder. The tests are hermetic: they use `tests/fake_pnp.py`, `tests/fake_worker.py` and `tests/fake_maakav.py`.

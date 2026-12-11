@@ -2,6 +2,20 @@
 # Use generic role keys (`local`, `uncensored`) rather than model-brand names;
 # Imperium discovers the active GGUF identity dynamically from the live slot.
 # No profile declares mmproj, so vision is deliberately unavailable.
+#
+# Hot path: one process, parallel_slots 3 (-np 3), --kv-unified, and
+# --cache-idle-slots. Do not switch router mode between 1 and 3 slots.
+# Context splits only while Pi fanout reservations are active (ADR-0026).
+# Solo Hermes keeps the full live pool minus the KV margin.
+#
+# sleep_idle_seconds is off unless set, and must be greater than
+# active_window_seconds (900) or it is ignored.
+# sleep_idle_seconds: 1800
+#
+# hermes_sync.restart_command is off unless it is a non-empty argv list.
+# Imperium does not edit Hermes config.yaml. Hermes reads live n_ctx itself.
+# hermes_sync:
+#   restart_command: ["hermes", "gateway", "restart"]
 slot_id: slot_chat
 default_profile: local
 poll_seconds: 3
@@ -15,17 +29,15 @@ profiles:
   local:
     model_path: C:\path\to\primary-aligned-chat.gguf
     chat_template_path: C:\path\to\primary-chat-template.jinja
-    context_size: 131072
     default_max_tokens: 16384
     supported_reasoning_efforts: [low, medium, xhigh]
     gpu_layers: -1
     batch_size: 2048
     threads: 8
-    parallel_slots: 1
+    parallel_slots: 3
     flash_attention: true
     fit: true
     fit_target_mib: 1024
-    fit_ctx_min: 65536
     jinja: true
     trust_tier: local_aligned
     supports_tools: true
@@ -50,10 +62,9 @@ profiles:
       - q8_0
       - -ub
       - "512"
-      - --fit-ctx
-      - "65536"
       - --cont-batching
       - --kv-unified
+      - --cache-idle-slots
       - --cache-reuse
       - "256"
       - --load-mode
@@ -73,16 +84,14 @@ profiles:
   uncensored:
     model_path: C:\path\to\uncensored-chat.gguf
     chat_template_path: C:\path\to\uncensored-chat-template.jinja
-    context_size: 131072
     supported_reasoning_efforts: [none]
     gpu_layers: -1
     batch_size: 2048
     threads: 8
-    parallel_slots: 1
+    parallel_slots: 3
     flash_attention: true
     fit: true
     fit_target_mib: 1024
-    fit_ctx_min: 65536
     jinja: true
     trust_tier: local_uncensored
     supports_tools: true
@@ -101,10 +110,9 @@ profiles:
       - q8_0
       - -ub
       - "512"
-      - --fit-ctx
-      - "65536"
       - --cont-batching
       - --kv-unified
+      - --cache-idle-slots
       - --cache-reuse
       - "256"
       - --load-mode

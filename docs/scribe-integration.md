@@ -53,7 +53,8 @@ to Pen & Paper itself (see the delegated worker's `scribe_sink.py` under
 ## Admission and privacy
 
 `A0_FLEET_SCRIBE_MAX_ACTIVE=1` and `A0_FLEET_SCRIBE_MAX_QUEUE=4` are the defaults.
-These bounds are independent of `A0_FLEET_MAX_ACTIVE` / `A0_FLEET_MAX_QUEUE`.
+These bounds are independent of the live per-slot GPU lanes and of
+`A0_FLEET_MAX_QUEUE`.
 The actual selected slot's role chooses the queue; client headers cannot choose
 it. `/fleet/status` exposes `queues["local:scribe"]`, and responses carry
 `X-A0-Admission-Lane`. Streaming retains admission until completion/disconnect.

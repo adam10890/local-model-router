@@ -19,6 +19,16 @@ from typing import Any, Dict, List, Optional
 
 from .base import BackendType, InferenceBackend, SlotStatus
 
+
+def _optional_context_size(raw: Any) -> Optional[int]:
+    if raw in (None, ""):
+        return None
+    try:
+        size = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return size if size > 0 else None
+
 # Docker SDK is optional — imported lazily
 _docker = None
 _docker_errors = None
@@ -376,20 +386,22 @@ class DockerBackend(InferenceBackend):
     def _build_container_cmd(self, config: Dict[str, Any]) -> List[str]:
         """Build llama-server command line for container execution."""
         port = int(config.get("port", 8080))
-        ctx_size = int(config.get("context_size", 8192))
+        ctx_size = _optional_context_size(config.get("context_size"))
         batch_size = int(config.get("batch_size", 512))
         threads = int(config.get("threads", 4))
         parallel = int(config.get("parallel_slots", 1))
         gpu_layers = config.get("gpu_layers", -1)
 
-        cmd = [
-            "--ctx-size", str(ctx_size),
+        cmd: List[str] = []
+        if ctx_size is not None:
+            cmd.extend(["--ctx-size", str(ctx_size)])
+        cmd.extend([
             "--batch-size", str(batch_size),
             "--threads", str(threads),
             "--parallel", str(parallel),
             "--port", str(port),
             "--host", "0.0.0.0",
-        ]
+        ])
 
         if config.get("router_mode"):
             # ── Router Mode: directory-based hot-swap ─────────────────

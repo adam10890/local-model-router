@@ -747,6 +747,9 @@ class RouterContext:
     triggers: HarnessTriggerController = field(
         default_factory=lambda: HarnessTriggerController(TriggerPolicy())
     )
+    capacity: Any = None
+    slot_queues: Any = None
+    local_queue_explicit: bool = False
 
     def bind(
         self,
@@ -795,6 +798,7 @@ class RouterContext:
         self.observer.set_runtime_slot(
             self.gpu_cfg.slot_id,
             model_id=model,
+            hermes_gpu_profile=profile,
             effective_n_ctx=effective_n_ctx,
             configured_n_ctx=profile_cfg.get("context_size"),
             context_source=self.hermes_watcher.context_source if self.hermes_watcher is not None else None,

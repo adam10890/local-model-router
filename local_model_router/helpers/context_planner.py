@@ -20,13 +20,13 @@ except ImportError:  # pragma: no cover - standalone helper import mode
 
 DEFAULT_EFFECTIVE_CTX_RATIO = 0.70
 DEFAULT_VRAM_SAFETY_MARGIN_GB = 2.5
-DEFAULT_CONTEXT_BUCKETS = (8192, 16384, 32768, 65536, 98304, 131072, 196608, 262144)
+DEFAULT_CONTEXT_BUCKETS = (8192, 16384, 32768, 65536, 98304, 131072, 196608)
 
 ROLE_MIN_ENV = {
-    "chat": ("A0_LMM_MIN_CTX_CHAT", "CHAT_CTX_SIZE", "LMM_CHAT_CTX_SIZE"),
-    "utility": ("A0_LMM_MIN_CTX_UTILITY", "UTILITY_CTX_SIZE", "LMM_UTILITY_CTX_SIZE"),
-    "embed": ("A0_LMM_MIN_CTX_EMBED", "EMBED_CTX_SIZE", "LMM_EMBED_CTX_SIZE"),
-    "embedding": ("A0_LMM_MIN_CTX_EMBED", "EMBED_CTX_SIZE", "LMM_EMBED_CTX_SIZE"),
+    "chat": ("A0_LMM_MIN_CTX_CHAT",),
+    "utility": ("A0_LMM_MIN_CTX_UTILITY",),
+    "embed": ("A0_LMM_MIN_CTX_EMBED",),
+    "embedding": ("A0_LMM_MIN_CTX_EMBED",),
 }
 
 ROLE_DEFAULT_MIN_CTX = {
@@ -220,11 +220,12 @@ def kv_cache_gb(
 
 
 def _round_down_context(value: int, min_ctx: int, n_ctx_train: Optional[int]) -> int:
-    ceiling = n_ctx_train if n_ctx_train and n_ctx_train > 0 else DEFAULT_CONTEXT_BUCKETS[-1]
-    max_allowed = max(1024, min(value, ceiling))
-    candidates = [b for b in DEFAULT_CONTEXT_BUCKETS if b <= max_allowed]
-    if candidates:
-        chosen = candidates[-1]
+    max_allowed = max(1024, int(value))
+    if n_ctx_train and n_ctx_train > 0:
+        max_allowed = min(max_allowed, int(n_ctx_train))
+    if max_allowed <= DEFAULT_CONTEXT_BUCKETS[-1]:
+        candidates = [bucket for bucket in DEFAULT_CONTEXT_BUCKETS if bucket <= max_allowed]
+        chosen = candidates[-1] if candidates else (max_allowed // 1024) * 1024
     else:
         chosen = (max_allowed // 1024) * 1024
     return max(1024, chosen, min_ctx if max_allowed >= min_ctx else chosen)

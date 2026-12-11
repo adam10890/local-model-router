@@ -43,14 +43,16 @@ from .context import (
     _stream_upstream_response,
     legacy_orchestrator_enabled,
 )
+from .capacity import CapacityMonitor
 from .fleet_control import FleetControlHandler, configured_backend, fleet_control_enabled
-from .fleet_manager import FleetQueue, FleetStore, _int_from_env
+from .fleet_manager import FleetQueue, FleetStore, LocalLane, SlotQueues, _int_from_env
 from .harness_triggers import HarnessTriggerController, load_trigger_policy
 from .hermes_model_watcher import (
     HermesModelWatcher,
     load_hermes_gpu_config,
     pin_extra_ids,
 )
+from .hermes_sync import HermesSync, HermesSyncConfig
 from .http_client import SharedHttpClient
 from .models_listing import FetchFn
 from .observer import ObserverBackend
@@ -109,7 +111,11 @@ def create_app(
     config_writes_requested = os.environ.get("A0_LMM_ROUTER_ENABLE_CONFIG_WRITES") == "1"
     config_writes_enabled = config_writes_requested and bool(api_key)
     store = fleet_store or FleetStore()
-    queue = fleet_queue or FleetQueue()
+    max_queue = _int_from_env("A0_FLEET_MAX_QUEUE", 32, minimum=0)
+    slot_queues = SlotQueues(max_queue)
+    local_queue_explicit = fleet_queue is not None
+    queue = fleet_queue if local_queue_explicit else LocalLane(slot_queues, max_queue)
+    capacity = CapacityMonitor(slot_queues, lambda: observer.get_slots())
     prompt_cache = InMemoryPromptCache() if prompt_cache_enabled() else None
     setup_engine = SetupEngine(home=setup_home, config_path=observer.config_path)
     setup_token = secrets.token_urlsafe(24)
@@ -250,6 +256,9 @@ def create_app(
         http_client=http_client,
         models_fetch=models_fetch,
         triggers=HarnessTriggerController(load_trigger_policy(conf_dir / "triggers.yaml")),
+        capacity=capacity,
+        slot_queues=slot_queues,
+        local_queue_explicit=local_queue_explicit,
     )
     ctx.studio_events = StudioLifecycle()
     ctx.intent_handler = RoutingIntentHandler(
@@ -259,12 +268,24 @@ def create_app(
         evaluation_snapshot_fn=lambda: ctx.store.latest_model_snapshot("model_evaluation"),
         manager_factory=(lambda: shared_manager) if shared_manager is not None else None,
     )
+    hermes_sync = (
+        HermesSync(
+            HermesSyncConfig(
+                restart_command=tuple(gpu_cfg.hermes_restart_command),
+                drain_notice_seconds=gpu_cfg.drain_notice_seconds,
+            ),
+            inflight=lambda _scope: ctx.store.open_request_count_all(),
+        )
+        if gpu_cfg is not None
+        else None
+    )
     hermes_watcher = (
         HermesModelWatcher(
             cfg=gpu_cfg,
             pin=ctx.pin_hermes_gpu,
             publish_fn=ctx.publish_hermes_gpu,
             clear_fn=ctx.clear_hermes_gpu,
+            hermes_sync=hermes_sync,
             manager_factory=lambda: shared_manager,
         )
         if (
@@ -293,6 +314,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
+        capacity_task = asyncio.create_task(capacity.run())
         swarm_sweep = None
         if swarm_policy.enabled:
             swarm_sweep = asyncio.create_task(ctx.swarm_registry.sweep_forever())
@@ -324,6 +346,12 @@ def create_app(
         try:
             yield
         finally:
+            capacity.stop()
+            capacity_task.cancel()
+            try:
+                await capacity_task
+            except asyncio.CancelledError:
+                pass
             if cpu_warm is not None:
                 cpu_warm.cancel()
                 try:

@@ -221,7 +221,6 @@ OBSERVER_HOST=127.0.0.1
 OBSERVER_PORT=9000
 A0_LMM_ROUTER_CONFIG=conf/llama_cpp_servers.yaml
 A0_LMM_ROUTER_API_KEY=change-me
-A0_FLEET_MAX_ACTIVE=1
 A0_FLEET_MAX_QUEUE=32
 # Router address used by the MCP bridge:
 A0_LMM_ROUTER_BASE_URL=http://127.0.0.1:9000
@@ -250,7 +249,9 @@ telemetry.
 
 ## Admission lanes
 
-Local requests use the existing bounded `local` lane. An upstream with
+Local GPU and CPU targets use one queue per slot, `local:<slot_id>`. The
+concurrency ceiling is that llama-server's live `total_slots` from `/props`
+(`GET /fleet/capacity`). `scribe` keeps `local:scribe`. An upstream with
 `max_active` gets its own in-memory `upstream:<name>` lane; `max_queue`
 defaults to 32. An upstream without `max_active` delegates capacity to the
 provider and must omit `max_queue`. Invalid upstream entries remain visible
@@ -354,8 +355,10 @@ For the managed Hermes path, keep `slot_chat` infrastructure-only in
 
 Copy `conf/hermes_gpu_profiles.example.yaml` to the ignored local
 `conf/hermes_gpu_profiles.yaml` and replace its paths. That file owns GGUF and
-chat-template paths, llama.cpp load flags, capabilities, configured context,
-and output defaults. Keeping those fields out of the slot prevents two copies
+chat-template paths, llama.cpp load flags, capabilities, and output defaults.
+The example does not pin a context cap. Solo Hermes uses the live pool minus
+the KV margin. A Pi fanout reservation splits that window (ADR-0026). Hermes
+reads `n_ctx` from the router; Imperium does not edit Hermes `config.yaml`. Keeping those fields out of the slot prevents two copies
 of `extra_args` from drifting. The one-time migration may retain one backup of
 the old local fleet config; normal swaps update only process memory and the
 small atomic state file, not YAML or per-swap backups.

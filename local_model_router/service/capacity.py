@@ -1,0 +1,944 @@
+"""Live slot capacity and the 3-way local admission policy.
+
+The poller stays off the request path. ``can_admit_parallel`` and
+``choose_lane`` are pure: the same request and view always return the same
+decision, and neither stores tasks, agents, prompts, or commitments.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Mapping, Optional
+
+from local_model_router.helpers.compute_monitor import query_gpus
+from local_model_router.service.fleet_manager import (
+    Admission,
+    FleetQueue,
+    QueueFull,
+    SlotQueues,
+)
+
+FetchFn = Callable[[str, float], Awaitable[Any]]
+GpuQuery = Callable[[], Any]
+
+EWMA_ALPHA = 0.2
+CPU_TIME_MARGIN_S = 1.0
+KV_MARGIN_FLOOR = 4096
+KV_MARGIN_RATIO = 0.05
+CPU_CONTEXT_FIT = 0.7
+SWAP_HOLD_FLOOR_S = 300.0
+SWAP_HOLD_MULTIPLE = 5.0
+POLL_INTERVAL_S = 15.0
+POLL_TIMEOUT_S = 0.5
+
+REASON_PARALLEL = "capacity:parallel"
+REASON_SWAP = "capacity:swap"
+REASON_CPU = "capacity:cpu_overflow"
+REASON_SCRIBE = "capacity:scribe"
+REASON_WAIT = "capacity:wait"
+REASON_SWAP_HELD = "capacity:swap_held"
+REASON_CODES = (REASON_PARALLEL, REASON_SWAP, REASON_CPU)
+
+_CLASS_LIMITS: dict[str, tuple[Optional[float], Optional[float]]] = {
+    "high": (40.0, 4.0),
+    "normal": (20.0, 10.0),
+    "low": (None, None),
+}
+_BUSY_STATES = {1, "1", "processing", "busy", "generating", "decoding"}
+_CPU_ROLES = {"utility"}
+
+
+def class_limits(priority: str) -> tuple[Optional[float], Optional[float]]:
+    """Decode floor (tok/s) and TTFT ceiling (seconds). Low has neither."""
+    return _CLASS_LIMITS.get(priority, _CLASS_LIMITS["normal"])
+
+
+def kv_margin(pool_tokens: float) -> float:
+    """Reserved KV tokens: ``M = max(5% * P, 4096)``."""
+    return max(float(pool_tokens) * KV_MARGIN_RATIO, float(KV_MARGIN_FLOOR))
+
+
+def scale_down_cooldown_s() -> float:
+    """Hold a larger fanout split: ``T_cool = max(2 * POLL_INTERVAL_S, 30s)``."""
+    return max(2.0 * POLL_INTERVAL_S, 30.0)
+
+
+def context_budget(pool_tokens: float, n_eff: int) -> int:
+    """``B(N) = (P - M) / N_eff``.
+
+    ``N_eff`` is 1 when no Pi fanout reservation is active, so solo Hermes
+    receives the full window ``P - M``.
+    """
+    usable = float(pool_tokens) - kv_margin(pool_tokens)
+    if usable <= 0:
+        return 0
+    return int(usable // max(1, int(n_eff)))
+
+
+_RESERVATION_NAME = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+_MAX_RESERVATION_TTL_S = 86400.0
+_MAX_RESERVATION_MEMBERS = 64
+
+
+@dataclass
+class Reservation:
+    group: str
+    member: str
+    expires_at: float
+    agent_id: str = ""
+
+
+class ReservationBook:
+    """Pi fanout members. Expired rows drop out on the next read.
+
+    Scale-up applies immediately. Scale-down keeps the previous ``N_eff``
+    for ``T_cool`` so the split does not thrash. Dropping to zero reservations
+    returns solo ``N_eff = 1`` immediately.
+    """
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        cooldown_s: Optional[float] = None,
+    ) -> None:
+        self._clock = clock
+        self.cooldown_s = scale_down_cooldown_s() if cooldown_s is None else float(cooldown_s)
+        self._items: dict[tuple[str, str], Reservation] = {}
+        self._peak = 1
+        self._cool_until = 0.0
+
+    def _now(self, now: Optional[float]) -> float:
+        return self._clock() if now is None else float(now)
+
+    def _live(self, now: float) -> list[Reservation]:
+        dead = [key for key, item in self._items.items() if item.expires_at <= now]
+        for key in dead:
+            del self._items[key]
+        return list(self._items.values())
+
+    def _apply_n_eff(self, active: int, now: float) -> int:
+        if active <= 0:
+            self._peak = 1
+            self._cool_until = 0.0
+            return 1
+        if active >= self._peak:
+            self._peak = active
+            self._cool_until = 0.0
+            return active
+        if self._cool_until <= now:
+            if self._cool_until == 0.0:
+                self._cool_until = now + self.cooldown_s
+                return self._peak
+            self._peak = active
+            self._cool_until = 0.0
+            return active
+        return self._peak
+
+    def census(self, now: Optional[float] = None) -> tuple[int, int, bool]:
+        """Active reservations, ``N_eff``, and whether scale-down is cooling."""
+        moment = self._now(now)
+        active = len(self._live(moment))
+        n_eff = self._apply_n_eff(active, moment)
+        cooling = active > 0 and n_eff > active
+        return active, n_eff, cooling
+
+    def active_count(self, now: Optional[float] = None) -> int:
+        return self.census(now)[0]
+
+    def n_eff(self, now: Optional[float] = None) -> int:
+        return self.census(now)[1]
+
+    def reserve(
+        self,
+        group: str,
+        members: Any,
+        ttl_s: Any,
+        *,
+        agent_id: str = "",
+        now: Optional[float] = None,
+    ) -> dict[str, Any]:
+        if not isinstance(group, str) or not _RESERVATION_NAME.fullmatch(group):
+            raise ValueError("invalid_group")
+        if not isinstance(members, list) or not members:
+            raise ValueError("members_required")
+        if len(members) > _MAX_RESERVATION_MEMBERS:
+            raise ValueError("too_many_members")
+        names: list[str] = []
+        for member in members:
+            if not isinstance(member, str) or not _RESERVATION_NAME.fullmatch(member):
+                raise ValueError("invalid_member")
+            if member not in names:
+                names.append(member)
+        try:
+            ttl = float(ttl_s)
+        except (TypeError, ValueError):
+            raise ValueError("invalid_ttl") from None
+        if not (ttl > 0 and ttl <= _MAX_RESERVATION_TTL_S):
+            raise ValueError("invalid_ttl")
+        moment = self._now(now)
+        self._live(moment)
+        expires = moment + ttl
+        owner = str(agent_id or "")
+        for member in names:
+            self._items[(group, member)] = Reservation(group, member, expires, owner)
+        active, n_eff, cooling = self.census(moment)
+        return {
+            "group": group,
+            "members": names,
+            "ttl_seconds": ttl,
+            "active_reservations": active,
+            "n_eff": n_eff,
+            "cooling": cooling,
+        }
+
+    def release(self, group: str, member: str, now: Optional[float] = None) -> bool:
+        if not isinstance(group, str) or not _RESERVATION_NAME.fullmatch(group):
+            raise ValueError("invalid_group")
+        if not isinstance(member, str) or not _RESERVATION_NAME.fullmatch(member):
+            raise ValueError("invalid_member")
+        moment = self._now(now)
+        self._live(moment)
+        return self._items.pop((group, member), None) is not None
+
+    def rows(self, now: Optional[float] = None) -> list[dict[str, Any]]:
+        moment = self._now(now)
+        return [
+            {"group": item.group, "member": item.member, "agent_id": item.agent_id}
+            for item in self._live(moment)
+        ]
+
+
+def swap_hold_seconds(t_swap_s: Optional[float]) -> float:
+    """Anti-thrash hold: ``T_hold = max(5 * T_swap_ewma, 300s)``."""
+    if t_swap_s is None or t_swap_s <= 0:
+        return SWAP_HOLD_FLOOR_S
+    return max(SWAP_HOLD_MULTIPLE * float(t_swap_s), SWAP_HOLD_FLOOR_S)
+
+
+def swap_break_even(
+    t_swap_s: Optional[float],
+    t_drain_s: Optional[float],
+    t_run_new_s: Optional[float],
+    t_wait_cur_s: Optional[float],
+    t_run_alt_s: Optional[float],
+) -> bool:
+    """True when a swap finishes sooner than waiting on the loaded model."""
+    terms = (t_swap_s, t_drain_s, t_run_new_s, t_wait_cur_s, t_run_alt_s)
+    if any(term is None for term in terms):
+        return False
+    return (float(t_swap_s) + float(t_drain_s) + float(t_run_new_s)) < (
+        float(t_wait_cur_s) + float(t_run_alt_s)
+    )
+
+
+class Ewma:
+    """One exponential moving average. The first sample is the seed."""
+
+    def __init__(self, alpha: float = EWMA_ALPHA) -> None:
+        self.alpha = alpha
+        self.value: Optional[float] = None
+
+    def update(self, sample: float) -> float:
+        sample = float(sample)
+        if self.value is None:
+            self.value = sample
+        else:
+            self.value = self.alpha * sample + (1.0 - self.alpha) * self.value
+        return self.value
+
+
+class EwmaSeries:
+    """EWMA keyed by concurrency ``k``."""
+
+    def __init__(self, alpha: float = EWMA_ALPHA) -> None:
+        self.alpha = alpha
+        self._by_k: dict[int, Ewma] = {}
+
+    def update(self, k: int, sample: float) -> float:
+        tracker = self._by_k.setdefault(int(k), Ewma(self.alpha))
+        return tracker.update(sample)
+
+    def get(self, k: int) -> Optional[float]:
+        tracker = self._by_k.get(int(k))
+        return None if tracker is None else tracker.value
+
+    def mapping(self) -> dict[int, float]:
+        return {
+            k: tracker.value
+            for k, tracker in self._by_k.items()
+            if tracker.value is not None
+        }
+
+
+@dataclass(frozen=True)
+class CapacityRequest:
+    """Compute facts for one admission decision. No task or agent state."""
+
+    prompt_uncached: int
+    out_est: int
+    priority: str = "normal"
+    role: str = "chat"
+    pinned: bool = False
+    harness_id: str = ""
+    slot_id: str = ""
+    needs_tools: bool = False
+    needs_json: bool = False
+    needs_vision: bool = False
+    requires_other_gpu_profile: bool = False
+    t_drain_s: Optional[float] = None
+    t_run_new_s: Optional[float] = None
+    t_wait_cur_s: Optional[float] = None
+    t_run_alt_s: Optional[float] = None
+    t_cpu_s: Optional[float] = None
+    t_gpu_s: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class CapacityView:
+    """Immutable inputs for the pure admission checks."""
+
+    total_slots: Optional[int] = None
+    active: int = 0
+    pool_tokens: Optional[int] = None
+    used_tokens: int = 0
+    is_sleeping: bool = False
+    model_path: str = ""
+    n_ctx: Optional[int] = None
+    decode_tok_s: Mapping[int, float] = field(default_factory=dict)
+    prefill_tok_s: Mapping[int, float] = field(default_factory=dict)
+    running_floors: tuple[float, ...] = ()
+    t_swap_s: Optional[float] = None
+    last_swap_at: Optional[float] = None
+    now: float = 0.0
+    n_ctx_cpu: Optional[int] = None
+    cpu_supports_tools: bool = False
+    cpu_supports_json: bool = False
+    cpu_queue_s: float = 0.0
+    cpu_service_s: float = 0.0
+    cpu_margin_s: float = CPU_TIME_MARGIN_S
+    cpu_slot_id: str = "utility_cpu"
+    slot_id: str = ""
+    n_eff: int = 1
+
+
+@dataclass(frozen=True)
+class LaneDecision:
+    lane: str
+    reason: str
+    queue: str
+
+
+@dataclass
+class AdmissionPick:
+    queue: Optional[FleetQueue]
+    admission: Optional[Admission]
+    decision: Optional[LaneDecision]
+    deny_status: Optional[int]
+    deny_code: Optional[str]
+    hold_id: Optional[int]
+
+
+@dataclass
+class SlotObservation:
+    slot_id: str
+    total_slots: Optional[int] = None
+    n_ctx: Optional[int] = None
+    model_path: str = ""
+    is_sleeping: bool = False
+    active: int = 0
+    decoding: int = 0
+    reachable: bool = False
+    role: str = ""
+    context_size: Optional[int] = None
+    supports_tools: bool = False
+    supports_json: bool = False
+    error: Optional[str] = None
+
+
+def _integral(value: Any, *, minimum: int) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float) and value == int(value):
+        value = int(value)
+    if isinstance(value, int) and value >= minimum:
+        return value
+    return None
+
+
+def server_root(base_url: str) -> str:
+    """llama-server ``/props`` and ``/slots`` live beside ``/v1``, not under it."""
+    url = (base_url or "").rstrip("/")
+    if url.endswith("/v1"):
+        return url[:-3]
+    return url
+
+
+def parse_props(payload: Any) -> Optional[dict[str, Any]]:
+    """Read ``total_slots``, ``n_ctx``, ``model_path``, and ``is_sleeping``."""
+    if not isinstance(payload, dict):
+        return None
+    generated = payload.get("default_generation_settings")
+    n_ctx = _integral(payload.get("n_ctx"), minimum=1)
+    if n_ctx is None and isinstance(generated, dict):
+        n_ctx = _integral(generated.get("n_ctx"), minimum=1)
+    total = _integral(payload.get("total_slots"), minimum=0)
+    model_path = payload.get("model_path")
+    sleeping = payload.get("is_sleeping")
+    if (
+        total is None
+        and n_ctx is None
+        and not isinstance(model_path, str)
+        and not isinstance(sleeping, bool)
+    ):
+        return None
+    return {
+        "total_slots": total,
+        "n_ctx": n_ctx,
+        "model_path": model_path if isinstance(model_path, str) else "",
+        "is_sleeping": sleeping if isinstance(sleeping, bool) else False,
+    }
+
+
+def _row_active(row: Mapping[str, Any]) -> bool:
+    if row.get("is_processing") is True:
+        return True
+    if row.get("state") in _BUSY_STATES:
+        return True
+    task = row.get("id_task")
+    return isinstance(task, int) and not isinstance(task, bool) and task > 0
+
+
+def _row_decoding(row: Mapping[str, Any]) -> bool:
+    state = str(row.get("state") or "").lower()
+    if state in {"generating", "decoding"}:
+        return True
+    return row.get("is_processing") is True and row.get("next_token") not in (
+        None,
+        False,
+    )
+
+
+def parse_slot_census(payload: Any) -> Optional[dict[str, int]]:
+    """Count active and decoding slots. Prompt text is ignored."""
+    if isinstance(payload, dict):
+        rows = payload.get("slots")
+        if not isinstance(rows, list):
+            return None
+    elif isinstance(payload, list):
+        rows = payload
+    else:
+        return None
+    active = 0
+    decoding = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if _row_active(row):
+            active += 1
+        if _row_decoding(row):
+            decoding += 1
+    return {"active": active, "decoding": decoding}
+
+
+def vram_alarms(gpus: Any) -> list[str]:
+    alarms: list[str] = []
+    for gpu in gpus or ():
+        total = getattr(gpu, "total_vram_mb", None)
+        used = getattr(gpu, "used_vram_mb", None)
+        free = getattr(gpu, "free_vram_mb", None)
+        if not all(isinstance(part, int) for part in (total, used, free)):
+            continue
+        if used > total:
+            alarms.append("vram_overcommit")
+        if free < 0:
+            alarms.append("vram_negative_free")
+        if used + free > total + 1:
+            alarms.append("vram_inconsistent")
+    return alarms
+
+
+def can_admit_parallel(
+    req: CapacityRequest, view: CapacityView
+) -> tuple[bool, tuple[str, ...]]:
+    """Slot ceiling, unified KV budget, decode floor, and TTFT SLA."""
+    failures: list[str] = []
+    if view.is_sleeping:
+        failures.append("sleeping")
+    if view.total_slots is None or view.active >= view.total_slots:
+        failures.append("slot_ceiling")
+    if view.pool_tokens is None:
+        failures.append("kv_budget")
+    else:
+        margin = kv_margin(view.pool_tokens)
+        need = req.prompt_uncached + req.out_est
+        if view.pool_tokens - view.used_tokens - margin < need:
+            failures.append("kv_budget")
+        elif view.n_eff > 1 and need > context_budget(view.pool_tokens, view.n_eff):
+            failures.append("kv_budget")
+    t_min, ttft_limit = class_limits(req.priority)
+    rate = view.decode_tok_s.get(view.active + 1)
+    floors = [floor for floor in (t_min, *view.running_floors) if floor is not None]
+    if floors and (rate is None or rate < max(floors)):
+        failures.append("decode_floor")
+    if ttft_limit is not None and req.prompt_uncached > 0:
+        prefill = view.prefill_tok_s.get(view.active + 1)
+        if (
+            prefill is None
+            or prefill <= 0
+            or (req.prompt_uncached / prefill) > ttft_limit
+        ):
+            failures.append("ttft")
+    return (not failures), tuple(failures)
+
+
+def _in_swap_hold(view: CapacityView) -> bool:
+    if view.last_swap_at is None:
+        return False
+    return (view.now - view.last_swap_at) < swap_hold_seconds(view.t_swap_s)
+
+
+def _estimate_gpu_s(req: CapacityRequest, view: CapacityView) -> Optional[float]:
+    key = view.active + 1
+    prefill = view.prefill_tok_s.get(key)
+    rate = view.decode_tok_s.get(key)
+    if prefill is None or rate is None or prefill <= 0 or rate <= 0:
+        return None
+    return (req.prompt_uncached / prefill) + (req.out_est / rate)
+
+
+def _cpu_allowed(req: CapacityRequest, view: CapacityView) -> bool:
+    """Low or utility work only, and never chat (ADR-0006) or a pinned harness."""
+    if req.pinned or req.role == "chat":
+        return False
+    if req.priority != "low" and req.role != "utility":
+        return False
+    if req.needs_vision:
+        return False
+    if req.needs_tools and not view.cpu_supports_tools:
+        return False
+    if req.needs_json and not view.cpu_supports_json:
+        return False
+    if view.n_ctx_cpu is None or view.n_ctx_cpu <= 0:
+        return False
+    if (req.prompt_uncached + req.out_est) > CPU_CONTEXT_FIT * view.n_ctx_cpu:
+        return False
+    t_cpu = (
+        req.t_cpu_s
+        if req.t_cpu_s is not None
+        else view.cpu_queue_s + view.cpu_service_s
+    )
+    t_gpu = req.t_gpu_s if req.t_gpu_s is not None else _estimate_gpu_s(req, view)
+    if t_gpu is None:
+        return False
+    return (t_cpu + view.cpu_margin_s) < t_gpu
+
+
+def choose_lane(req: CapacityRequest, view: CapacityView) -> LaneDecision:
+    """Pick parallel, CPU overflow, or a GPU swap. Pinned work never falls back to CPU."""
+    slot_id = req.slot_id or view.slot_id or "gpu"
+    gpu_queue = f"local:{slot_id}"
+    if req.role == "scribe" or req.harness_id in {"scribe", "a0_scribe"}:
+        return LaneDecision("scribe", REASON_SCRIBE, "local:scribe")
+    if not req.requires_other_gpu_profile and can_admit_parallel(req, view)[0]:
+        return LaneDecision("parallel", REASON_PARALLEL, gpu_queue)
+    if req.requires_other_gpu_profile:
+        if _in_swap_hold(view):
+            return LaneDecision("wait", REASON_SWAP_HELD, gpu_queue)
+        if swap_break_even(
+            view.t_swap_s,
+            req.t_drain_s,
+            req.t_run_new_s,
+            req.t_wait_cur_s,
+            req.t_run_alt_s,
+        ):
+            return LaneDecision("swap", REASON_SWAP, gpu_queue)
+        return LaneDecision("wait", REASON_WAIT, gpu_queue)
+    if _cpu_allowed(req, view):
+        return LaneDecision("cpu_overflow", REASON_CPU, f"local:{view.cpu_slot_id}")
+    return LaneDecision("wait", REASON_WAIT, gpu_queue)
+
+
+async def default_fetch(url: str, timeout: float) -> Any:
+    """GET JSON off the event loop. Callers handle timeout and parse failure."""
+
+    def _read() -> Any:
+        request = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read(262144)
+        return json.loads(raw.decode("utf-8", "replace"))
+
+    return await asyncio.wait_for(asyncio.to_thread(_read), timeout=timeout + 0.25)
+
+
+class CapacityMonitor:
+    """Background ``/props`` + ``/slots`` poller, EWMA, and per-slot queue limits."""
+
+    def __init__(
+        self,
+        slot_queues: SlotQueues,
+        slot_source: Callable[[], Any],
+        *,
+        fetch: Optional[FetchFn] = None,
+        gpu_query: Optional[GpuQuery] = None,
+        interval_s: float = POLL_INTERVAL_S,
+        timeout_s: float = POLL_TIMEOUT_S,
+    ) -> None:
+        self.slot_queues = slot_queues
+        self._slot_source = slot_source
+        self._fetch = fetch or default_fetch
+        self._gpu_query = gpu_query or query_gpus
+        self.interval_s = interval_s
+        self.timeout_s = timeout_s
+        self.decode = EwmaSeries()
+        self.prefill = EwmaSeries()
+        self.t_swap = Ewma()
+        self.cpu_queue = Ewma()
+        self.cpu_service = Ewma()
+        self.last_swap_at: Optional[float] = None
+        self.reasons: dict[str, int] = {code: 0 for code in REASON_CODES}
+        self._obs: dict[str, SlotObservation] = {}
+        self._inflight: dict[int, tuple[int, Optional[float]]] = {}
+        self._seq = 0
+        self._alarms: list[str] = []
+        self._poll_error: Optional[str] = None
+        self._polls = 0
+        self._stopped = False
+        self.reservations = ReservationBook()
+
+    @property
+    def used_tokens(self) -> int:
+        return sum(tokens for tokens, _floor in self._inflight.values())
+
+    @property
+    def running_floors(self) -> tuple[float, ...]:
+        return tuple(
+            floor for _tokens, floor in self._inflight.values() if floor is not None
+        )
+
+    def hold(self, tokens: int, priority: str) -> int:
+        """Book KV for an admitted request. The token is an integer, not a prompt."""
+        self._seq += 1
+        floor, _ttft = class_limits(priority)
+        self._inflight[self._seq] = (max(0, int(tokens)), floor)
+        return self._seq
+
+    def release(self, hold_id: Optional[int]) -> None:
+        if hold_id is not None:
+            self._inflight.pop(hold_id, None)
+
+    def observe_decode(self, k: int, tok_s: float) -> float:
+        return self.decode.update(k, tok_s)
+
+    def observe_prefill(self, k: int, tok_s: float) -> float:
+        return self.prefill.update(k, tok_s)
+
+    def observe_swap(self, seconds: float, *, at: Optional[float] = None) -> float:
+        self.last_swap_at = time.time() if at is None else at
+        return self.t_swap.update(seconds)
+
+    def observe_cpu(self, *, queue_s: float, service_s: float) -> None:
+        self.cpu_queue.update(queue_s)
+        self.cpu_service.update(service_s)
+
+    def record(self, reason: str) -> None:
+        self.reasons[reason] = self.reasons.get(reason, 0) + 1
+
+    def seed_slot(self, slot_id: str, **fields: Any) -> SlotObservation:
+        obs = self._obs.get(slot_id) or SlotObservation(slot_id=slot_id)
+        for key, value in fields.items():
+            if hasattr(obs, key):
+                setattr(obs, key, value)
+        obs.reachable = True
+        self._obs[slot_id] = obs
+        return obs
+
+    def fresh(self, slot_id: str) -> bool:
+        obs = self._obs.get(slot_id)
+        return obs is not None and obs.reachable and obs.total_slots is not None
+
+    def _cpu_observation(self) -> Optional[SlotObservation]:
+        for obs in self._obs.values():
+            if (
+                obs.role in _CPU_ROLES
+                or obs.slot_id == "utility_cpu"
+                or obs.slot_id.endswith("_cpu")
+            ):
+                return obs
+        return None
+
+    def view_for(self, slot_id: str, *, now: Optional[float] = None) -> CapacityView:
+        obs = self._obs.get(slot_id)
+        cpu = self._cpu_observation()
+        n_ctx_cpu = None
+        if cpu is not None:
+            n_ctx_cpu = cpu.n_ctx or cpu.context_size
+        return CapacityView(
+            total_slots=None if obs is None else obs.total_slots,
+            active=0 if obs is None else obs.active,
+            pool_tokens=None if obs is None else obs.n_ctx,
+            used_tokens=self.used_tokens,
+            is_sleeping=False if obs is None else obs.is_sleeping,
+            model_path="" if obs is None else obs.model_path,
+            n_ctx=None if obs is None else obs.n_ctx,
+            decode_tok_s=self.decode.mapping(),
+            prefill_tok_s=self.prefill.mapping(),
+            running_floors=self.running_floors,
+            t_swap_s=self.t_swap.value,
+            last_swap_at=self.last_swap_at,
+            now=time.time() if now is None else now,
+            n_ctx_cpu=n_ctx_cpu,
+            cpu_supports_tools=bool(cpu and cpu.supports_tools),
+            cpu_supports_json=bool(cpu and cpu.supports_json),
+            cpu_queue_s=0.0 if self.cpu_queue.value is None else self.cpu_queue.value,
+            cpu_service_s=0.0
+            if self.cpu_service.value is None
+            else self.cpu_service.value,
+            cpu_slot_id="utility_cpu" if cpu is None else cpu.slot_id,
+            slot_id=slot_id,
+            n_eff=self.reservations.n_eff(),
+        )
+
+    def choose(
+        self, req: CapacityRequest, *, now: Optional[float] = None
+    ) -> LaneDecision:
+        decision = choose_lane(req, self.view_for(req.slot_id or "gpu", now=now))
+        self.record(decision.reason)
+        return decision
+
+    async def pick_local(self, req: CapacityRequest) -> AdmissionPick:
+        """Admit on the live per-slot queue, or refuse with an explicit reason."""
+        slot_id = req.slot_id or "gpu"
+        if not self.fresh(slot_id):
+            queue = self.slot_queues.queue_for(slot_id)
+            admission = await self._acquire(queue, req.priority)
+            return AdmissionPick(queue, admission, None, None, None, None)
+
+        view = self.view_for(slot_id)
+        decision = choose_lane(req, view)
+        if decision.lane == "swap":
+            self.record(decision.reason)
+            return AdmissionPick(None, None, decision, 503, REASON_SWAP, None)
+        if decision.lane == "cpu_overflow":
+            cpu_id = decision.queue.split(":", 1)[-1]
+            queue = self.slot_queues.queue_for(cpu_id)
+            admission = await self._acquire(queue, req.priority)
+            self.record(decision.reason)
+            return AdmissionPick(queue, admission, decision, None, None, None)
+        if decision.lane == "parallel":
+            return await self._admit_parallel(req, view, slot_id, decision)
+
+        _ok, failures = can_admit_parallel(req, view)
+        if "slot_ceiling" in failures and view.total_slots is not None:
+            queue = self.slot_queues.queue_for(slot_id)
+            await queue.apply_max_active(view.total_slots)
+            admission = await self._acquire(queue, req.priority)
+            if can_admit_parallel(req, self.view_for(slot_id))[0]:
+                hold_id = self.hold(req.prompt_uncached + req.out_est, req.priority)
+                granted = LaneDecision("parallel", REASON_PARALLEL, f"local:{slot_id}")
+                self.record(granted.reason)
+                return AdmissionPick(queue, admission, granted, None, None, hold_id)
+            await queue.release()
+        self.record(REASON_WAIT)
+        return AdmissionPick(None, None, decision, 429, REASON_WAIT, None)
+
+    async def _admit_parallel(
+        self,
+        req: CapacityRequest,
+        view: CapacityView,
+        slot_id: str,
+        decision: LaneDecision,
+    ) -> AdmissionPick:
+        queue = self.slot_queues.queue_for(slot_id)
+        if view.total_slots is not None:
+            await queue.apply_max_active(view.total_slots)
+        admission = await self._acquire(queue, req.priority)
+        hold_id = self.hold(req.prompt_uncached + req.out_est, req.priority)
+        self.record(decision.reason)
+        return AdmissionPick(queue, admission, decision, None, None, hold_id)
+
+    async def _acquire(self, queue: FleetQueue, priority: str) -> Admission:
+        try:
+            return await queue.acquire(priority)
+        except QueueFull as exc:
+            exc.queue = queue  # type: ignore[attr-defined]
+            raise
+
+    def _primary_pool(self) -> Optional[int]:
+        primary = next((obs for obs in self._obs.values() if obs.role == "chat"), None)
+        return None if primary is None else primary.n_ctx
+
+    def context_budget_tokens(self) -> Optional[int]:
+        return self.snapshot()["context_budget"]["budget_tokens"]
+
+    def snapshot(self) -> dict[str, Any]:
+        slots: dict[str, Any] = {}
+        for slot_id, obs in self._obs.items():
+            margin = None if obs.n_ctx is None else kv_margin(obs.n_ctx)
+            slots[slot_id] = {
+                "reachable": obs.reachable,
+                "role": obs.role,
+                "total_slots": obs.total_slots,
+                "active": obs.active,
+                "decoding": obs.decoding,
+                "n_ctx": obs.n_ctx,
+                "pool_tokens": obs.n_ctx,
+                "margin_tokens": margin,
+                "model_path": obs.model_path,
+                "is_sleeping": obs.is_sleeping,
+                "error": obs.error,
+            }
+        pool = self._primary_pool()
+        active, n_eff, cooling = self.reservations.census()
+        margin = None if pool is None else kv_margin(pool)
+        budget = None if pool is None else context_budget(pool, n_eff)
+        queues = {
+            name: {"mode": "bounded", **queue.snapshot()}
+            for name, queue in self.slot_queues.items()
+        }
+        return {
+            "ok": True,
+            "slots": slots,
+            "kv": {
+                "used_tokens": self.used_tokens,
+                "pool_tokens": pool,
+                "margin_tokens": margin,
+            },
+            "context_budget": {
+                "pool_tokens": pool,
+                "margin_tokens": margin,
+                "active_reservations": active,
+                "n_eff": n_eff,
+                "budget_tokens": budget,
+                "scale_down_cooldown_s": self.reservations.cooldown_s,
+                "cooling": cooling,
+            },
+            "reservations": self.reservations.rows(),
+            "ewma": {
+                "decode": {
+                    str(k): value for k, value in sorted(self.decode.mapping().items())
+                },
+                "prefill": {
+                    str(k): value for k, value in sorted(self.prefill.mapping().items())
+                },
+                "t_swap_s": self.t_swap.value,
+                "cpu_queue_s": self.cpu_queue.value,
+                "cpu_service_s": self.cpu_service.value,
+            },
+            "alarms": list(self._alarms),
+            "reasons": dict(self.reasons),
+            "queues": queues,
+            "poll": {"count": self._polls, "error": self._poll_error},
+        }
+
+    async def run(self) -> None:
+        """Sleep first so a short-lived process never blocks on the first probe."""
+        while not self._stopped:
+            try:
+                await asyncio.sleep(self.interval_s)
+            except asyncio.CancelledError:
+                raise
+            if self._stopped:
+                return
+            try:
+                await self.poll_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._poll_error = "poll_failed"
+
+    def stop(self) -> None:
+        self._stopped = True
+
+    async def poll_once(self) -> None:
+        try:
+            slots = list(self._slot_source() or [])
+        except Exception:
+            self._poll_error = "slot_source_failed"
+            slots = []
+        sleeping = False
+        for slot in slots:
+            if isinstance(slot, dict):
+                await self._poll_slot(slot)
+        sleeping = any(obs.is_sleeping for obs in self._obs.values())
+        await self._poll_gpus(sleeping)
+        self._polls += 1
+
+    async def _poll_slot(self, slot: Mapping[str, Any]) -> None:
+        slot_id = str(slot.get("id") or "")
+        if not slot_id:
+            return
+        obs = self._obs.get(slot_id) or SlotObservation(slot_id=slot_id)
+        obs.role = str(slot.get("role") or "")
+        obs.context_size = _integral(slot.get("context_size"), minimum=1)
+        obs.supports_tools = slot.get("supports_tools") is True
+        obs.supports_json = slot.get("supports_json_mode") is True
+        base = slot.get("base_url")
+        enabled = slot.get("enabled", True)
+        if not base or not enabled:
+            self._obs[slot_id] = obs
+            return
+        root = server_root(str(base))
+        try:
+            props_payload = await self._fetch(root + "/props", self.timeout_s)
+            census_payload = await self._fetch(root + "/slots", self.timeout_s)
+        except (asyncio.TimeoutError, TimeoutError, urllib.error.URLError, OSError):
+            obs.reachable = False
+            obs.error = "unreachable"
+            self._obs[slot_id] = obs
+            self._poll_error = "unreachable"
+            return
+        except Exception:
+            obs.reachable = False
+            obs.error = "unreachable"
+            self._obs[slot_id] = obs
+            self._poll_error = "unreachable"
+            return
+        parsed = parse_props(props_payload)
+        census = parse_slot_census(census_payload)
+        if parsed is None and census is None:
+            obs.reachable = False
+            obs.error = "malformed"
+            self._obs[slot_id] = obs
+            self._poll_error = "malformed"
+            return
+        obs.reachable = True
+        obs.error = None
+        self._poll_error = None
+        if parsed is not None:
+            obs.total_slots = parsed["total_slots"]
+            obs.n_ctx = parsed["n_ctx"]
+            obs.model_path = parsed["model_path"]
+            obs.is_sleeping = parsed["is_sleeping"]
+        if census is not None:
+            obs.active = census["active"]
+            obs.decoding = census["decoding"]
+        self._obs[slot_id] = obs
+        if obs.total_slots is not None and obs.role != "scribe":
+            queue = self.slot_queues.queue_for(slot_id)
+            await queue.apply_max_active(obs.total_slots)
+
+    async def _poll_gpus(self, sleeping: bool) -> None:
+        try:
+            gpus = await asyncio.wait_for(
+                asyncio.to_thread(self._gpu_query),
+                timeout=self.timeout_s + 1.0,
+            )
+        except Exception:
+            self._alarms = ["gpu_query_failed"]
+            return
+        alarms = vram_alarms(gpus)
+        if sleeping:
+            for gpu in gpus or ():
+                total = getattr(gpu, "total_vram_mb", 0) or 0
+                used = getattr(gpu, "used_vram_mb", 0) or 0
+                if total > 0 and used / total > 0.85:
+                    alarms.append("vram_sleep_residual")
+                    break
+        self._alarms = alarms

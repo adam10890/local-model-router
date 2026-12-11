@@ -28,3 +28,5 @@
 | 0022 | [Accept Studio workload events on the local fleet route](0022-accept-studio-workload-events-on-the-local-fleet-route.md) | Proposed | 2026-11-29 |
 | 0023 | [Publish loaded Hermes profile settings on model list](0023-publish-loaded-hermes-profile-settings-on-model-list.md) | Proposed Amends [0015](0015-hermes-gpu-session-swap.md) | 2026-12-05 |
 | 0024 | [Deterministic harness triggers for GPU and CPU standby](0024-deterministic-harness-triggers-for-gpu-and-cpu-standby.md) | Proposed Amends [0015](0015-hermes-gpu-session-swap.md) | 2026-12-07 |
+| 0025 | [Live capacity admission replaces the fixed local cap](0025-live-capacity-admission.md) | Proposed | 2026-12-10 |
+| 0026 | [Dynamic context budget for solo Hermes and Pi fanout](0026-dynamic-context-fanout.md) | Proposed Amends [0025](0025-live-capacity-admission.md) | 2026-12-10 |
