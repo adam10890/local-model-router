@@ -28,7 +28,7 @@ def _setup(
             "format": "json",
             "content": (
                 '{"providers":{"lmm-router":{"baseUrl":"' + base_url
-                + '","apiKey":"${ROUTER_API_KEY:-local}","api":"openai-completions",'
+                + '","apiKey":"${ROUTER_API_KEY}","api":"openai-completions",'
                 '"models":[{"id":"local","name":"LMM Router"}]}}}'
             ),
         }

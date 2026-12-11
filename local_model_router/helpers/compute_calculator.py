@@ -264,7 +264,7 @@ def _context_pool(
 
     A missing ``context_size`` is not a zero pool and not a fixed fallback.
     """
-    for key in ("context_size", "n_ctx", "effective_n_ctx", "live_n_ctx", "pool_tokens"):
+    for key in ("n_ctx", "effective_n_ctx", "live_n_ctx", "pool_tokens", "context_size"):
         found = _positive_ctx(slot_cfg.get(key))
         if found:
             return found

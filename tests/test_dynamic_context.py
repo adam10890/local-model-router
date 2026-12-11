@@ -334,6 +334,17 @@ def test_geometry_does_not_invent_a_context_cap_or_per_slot_split():
     )
     assert live.configured_ctx_pool == POOL
     assert live.per_slot_ctx_cap == POOL
+    live_wins = extract_slot_geometry(
+        {
+            "id": "slot",
+            "context_size": 4096,
+            "n_ctx": POOL,
+            "parallel_slots": 1,
+            "gpu_layers": 0,
+            "extra_args": ["--kv-unified"],
+        }
+    )
+    assert live_wins.configured_ctx_pool == POOL
     divided = extract_slot_geometry(
         {"id": "slot", "context_size": 131072, "parallel_slots": 4, "gpu_layers": 0}
     )
@@ -425,7 +436,7 @@ def test_fanout_reserves_isolates_records_and_releases(tmp_path, monkeypatch):
         assert provider["headers"]["x-parallel-group"] == "job"
         assert provider["headers"]["x-agent-id"].startswith("pi-")
         assert provider["models"][0]["contextWindow"] == 332049
-        assert provider["apiKey"] == "${ROUTER_API_KEY:-local}"
+        assert provider["apiKey"] == "${ROUTER_API_KEY}"
         assert "not-a-real-token" not in json.dumps(models)
         assert "OPENAI_API_KEY" not in env
         assert argv[argv.index("--provider") + 1] == "imperium"
@@ -540,6 +551,121 @@ def test_fanout_pages_overlap_and_secrets_stay_on_local_pi(tmp_path, monkeypatch
     assert secret["workers"][0]["status"] == "done"
     assert any("secret_pattern" in code for code in secret["workers"][0]["reason_codes"])
     assert "route:pi_local_only" in secret["workers"][0]["reason_codes"]
+
+
+def test_default_spawn_resolves_pi_cmd(monkeypatch, tmp_path):
+    resolved = tmp_path / "pi.cmd"
+    seen = {}
+
+    def fake_which(cmd):
+        seen["which"] = cmd
+        return str(resolved)
+
+    def fake_run(argv, **_kwargs):
+        seen["argv"] = list(argv)
+
+        class _Proc:
+            returncode = 0
+            stdout = b"ok"
+            stderr = b""
+
+        return _Proc()
+
+    monkeypatch.setattr(worker_dispatch.shutil, "which", fake_which)
+    monkeypatch.setattr(worker_dispatch.subprocess, "run", fake_run)
+    code, output = worker_dispatch._default_spawn(["pi", "-p"], {}, str(tmp_path))
+    assert code == 0
+    assert output == "ok"
+    assert seen["which"] == "pi"
+    assert seen["argv"][0] == str(resolved)
+    assert seen["argv"][1] == "-p"
+
+
+def test_pi_worker_env_defaults_router_key_and_strips_cloud(tmp_path):
+    env = worker_dispatch.pi_worker_env(
+        {
+            "PATH": "/usr/bin",
+            "NVIDIA_API_KEY": "nv",
+            "CEREBRAS_API_KEY": "ce",
+            "ZAI_API_KEY": "zai",
+            "KIMI_API_KEY": "kimi",
+            "AWS_BEARER_TOKEN_BEDROCK": "aws",
+            "OPENAI_API_KEY": "sk-cloud",
+        },
+        tmp_path,
+    )
+    assert env["ROUTER_API_KEY"] == "local"
+    assert env["PATH"] == "/usr/bin"
+    for key in (
+        "NVIDIA_API_KEY",
+        "CEREBRAS_API_KEY",
+        "ZAI_API_KEY",
+        "KIMI_API_KEY",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "OPENAI_API_KEY",
+    ):
+        assert key not in env
+
+
+def test_imperium_root_strips_v1_suffix(monkeypatch):
+    monkeypatch.setenv("IMPERIUM_URL", "http://127.0.0.1:9000/v1/")
+    assert worker_dispatch.imperium_root() == "http://127.0.0.1:9000"
+    assert worker_dispatch.pi_base_url() == "http://127.0.0.1:9000/harnesses/pi/v1"
+
+
+def test_fanout_release_waits_out_a_late_refresh(tmp_path, monkeypatch):
+    monkeypatch.setenv("PNP_CMD", json.dumps([sys.executable, str(FAKE_PNP)]))
+    monkeypatch.setenv("FAKE_PNP_STATE", str(tmp_path / "pnp.json"))
+    order = []
+
+    def reserve(group, members, ttl):
+        if not order:
+            order.append("reserve")
+            return {"context_budget": 1000, "n_eff": 1}
+        time.sleep(0.4)
+        order.append("refresh")
+        return {"context_budget": 1000, "n_eff": 1}
+
+    def release(group, member):
+        order.append("release")
+
+    worker_dispatch.run_fanout(
+        "race",
+        ["a"],
+        jobs_root=tmp_path / "jobs",
+        reserve=reserve,
+        release=release,
+        spawn=lambda *_args: (0, "ok"),
+        refresh_s=0.05,
+    )
+    assert "refresh" in order
+    assert order.index("release") > order.index("refresh")
+
+
+def test_fanout_releases_when_reserve_times_out(tmp_path, monkeypatch):
+    monkeypatch.setenv("PNP_CMD", json.dumps([sys.executable, str(FAKE_PNP)]))
+    monkeypatch.setenv("FAKE_PNP_STATE", str(tmp_path / "pnp.json"))
+    released = []
+
+    def reserve(group, members, ttl):
+        raise TimeoutError("accepted then timed out")
+
+    def release(group, member):
+        released.append(member)
+
+    try:
+        worker_dispatch.run_fanout(
+            "late",
+            ["a"],
+            jobs_root=tmp_path / "jobs",
+            reserve=reserve,
+            release=release,
+            spawn=lambda *_args: (0, "ok"),
+            refresh_s=0,
+        )
+    except TimeoutError:
+        pass
+    assert released == ["a"]
 
 
 def test_launch_pi_argv_pins_the_local_provider():

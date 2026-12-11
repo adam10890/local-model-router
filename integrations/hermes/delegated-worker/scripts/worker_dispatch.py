@@ -376,7 +376,8 @@ _CLOUD_ENV = {
     "GOOGLE_API_KEY", "XAI_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY",
     "MISTRAL_API_KEY", "COHERE_API_KEY", "TOGETHER_API_KEY", "FIREWORKS_API_KEY",
     "DEEPSEEK_API_KEY", "PERPLEXITY_API_KEY", "AZURE_OPENAI_API_KEY",
-    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_BEARER_TOKEN_BEDROCK",
+    "NVIDIA_API_KEY", "CEREBRAS_API_KEY", "ZAI_API_KEY", "KIMI_API_KEY",
 }
 _CLOUD_PREFIXES = (
     "OPENAI_", "ANTHROPIC_", "GEMINI_", "GOOGLE_API", "XAI_", "OPENROUTER_",
@@ -386,14 +387,15 @@ _KEEP_ENV = {"IMPERIUM_API_KEY", "ROUTER_API_KEY", "IMPERIUM_URL", "IMPERIUM_REP
 
 
 def imperium_root():
-    return os.environ.get("IMPERIUM_URL", "http://127.0.0.1:9000").rstrip("/")
+    """Router origin. A trailing ``/v1`` belongs to the OpenAI prefix, not the fleet API."""
+    root = os.environ.get("IMPERIUM_URL", "http://127.0.0.1:9000").strip().rstrip("/")
+    if root.endswith("/v1"):
+        root = root[:-3].rstrip("/")
+    return root
 
 
 def pi_base_url():
-    root = imperium_root()
-    if root.endswith("/v1"):
-        root = root[:-3]
-    return root + "/harnesses/pi/v1"
+    return imperium_root() + "/harnesses/pi/v1"
 
 
 def fanout_ttl(requested):
@@ -417,8 +419,8 @@ def pi_worker_env(source, agent_dir):
         if key in _CLOUD_ENV or key.startswith(_CLOUD_PREFIXES):
             continue
         env[key] = value
-    if env.get("IMPERIUM_API_KEY") and "ROUTER_API_KEY" not in env:
-        env["ROUTER_API_KEY"] = env["IMPERIUM_API_KEY"]
+    if not env.get("ROUTER_API_KEY"):
+        env["ROUTER_API_KEY"] = env.get("IMPERIUM_API_KEY") or "local"
     env["PI_CODING_AGENT_DIR"] = str(agent_dir)
     return env
 
@@ -435,7 +437,7 @@ def write_pi_models(agent_dir, *, agent_id, group, context_window=None):
             "imperium": {
                 "baseUrl": pi_base_url(),
                 "api": "openai-completions",
-                "apiKey": "${ROUTER_API_KEY:-local}",
+                "apiKey": "${ROUTER_API_KEY}",
                 "headers": headers,
                 "models": [model],
             }
@@ -453,8 +455,8 @@ class FanoutError(Exception):
         self.code = code
 
 
-def _router_json(method, path, body, group):
-    base = os.environ.get("IMPERIUM_URL", "http://127.0.0.1:9000").rstrip("/")
+def _router_json(method, path, body, group, timeout=30):
+    base = imperium_root()
     data = None if body is None else json.dumps(body).encode("utf-8")
     headers = {"Accept": "application/json", "x-agent-id": "hermes", "x-parallel-group": group}
     if data is not None:
@@ -464,7 +466,7 @@ def _router_json(method, path, body, group):
         headers["Authorization"] = "Bearer " + key
     request = urllib.request.Request(base + path, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if method == "DELETE" and exc.code == 404:
@@ -472,10 +474,14 @@ def _router_json(method, path, body, group):
         raise FanoutError("reservation_failed") from None
 
 
+REFRESH_HTTP_S = 5
+
+
 def _default_reserve(group, members, ttl):
     return _router_json(
         "POST", "/fleet/capacity/reservations",
         {"group": group, "members": members, "ttl_seconds": ttl}, group,
+        timeout=REFRESH_HTTP_S,
     )
 
 
@@ -484,6 +490,9 @@ def _default_release(group, member):
 
 
 def _default_spawn(argv, env, cwd):
+    argv = list(argv)
+    if argv:
+        argv[0] = shutil.which(argv[0]) or argv[0]
     try:
         proc = subprocess.run(
             argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
@@ -524,13 +533,14 @@ def run_fanout(group, pages, *, tools=PI_TOOLS, brief_dir=None, sys_file=None, t
     release = release or _default_release
     spawn = spawn or _default_spawn
     root = Path(jobs_root) if jobs_root else jobs_dir() / "fanout" / group
-    reserved = False
+    reserve_started = False
     released = []
     stop_refresh = threading.Event()
+    refresh_lock = threading.Lock()
     refresher = None
     try:
+        reserve_started = True
         payload = reserve(group, members, ttl)
-        reserved = True
         budget = payload.get("context_budget") if isinstance(payload, dict) else None
         if not isinstance(budget, int) or budget <= 0:
             raise FanoutError("context_budget_unavailable")
@@ -538,10 +548,13 @@ def run_fanout(group, pages, *, tools=PI_TOOLS, brief_dir=None, sys_file=None, t
 
         def _refresh():
             while not stop_refresh.wait(interval):
-                try:
-                    reserve(group, members, ttl)
-                except Exception:
-                    return
+                with refresh_lock:
+                    if stop_refresh.is_set():
+                        return
+                    try:
+                        reserve(group, members, ttl)
+                    except Exception:
+                        return
 
         if interval and interval > 0:
             refresher = threading.Thread(target=_refresh, daemon=True)
@@ -617,9 +630,11 @@ def run_fanout(group, pages, *, tools=PI_TOOLS, brief_dir=None, sys_file=None, t
         }
     finally:
         stop_refresh.set()
+        with refresh_lock:
+            pass
         if refresher is not None:
-            refresher.join(timeout=1)
-        if reserved:
+            refresher.join(timeout=REFRESH_HTTP_S + 1)
+        if reserve_started:
             for member in members:
                 try:
                     release(group, member)
