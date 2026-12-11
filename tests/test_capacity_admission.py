@@ -151,9 +151,11 @@ def test_idle_slot_admits_without_speed_evidence_but_keeps_hard_limits():
             idle = _view(decode_tok_s=rates, prefill_tok_s=rates)
             assert can_admit_parallel(_req(priority=priority), idle) == (True, ())
 
-    # ADR-0025: next to running work, a missing measurement still refuses.
+    # Next to running work, only a measured rate can refuse.
     busy = _view(active=1, decode_tok_s={}, prefill_tok_s={})
-    assert can_admit_parallel(_req(), busy) == (False, ("decode_floor", "ttft"))
+    assert can_admit_parallel(_req(priority="high"), busy) == (True, ())
+    measured = _view(active=1, decode_tok_s={2: 5.0}, prefill_tok_s={2: 1.0})
+    assert can_admit_parallel(_req(), measured) == (False, ("decode_floor", "ttft"))
 
     # The packaged default window equals the KV margin, so the margin cannot apply.
     packaged = _view(total_slots=1, pool_tokens=4_096)
@@ -203,6 +205,30 @@ def test_unmeasured_single_slot_serves_sequential_and_queued_requests():
         third = await asyncio.wait_for(monitor.pick_local(_req()), 1)
         assert third.deny_status is None
         assert "capacity:wait" not in monitor.reasons
+
+    asyncio.run(scenario())
+
+
+def test_unmeasured_server_fills_its_slots_then_queues():
+    async def scenario():
+        monitor = _monitor([])
+        monitor.seed_slot("slot_chat", total_slots=3, n_ctx=131_072, role="chat")
+        picks = [await monitor.pick_local(_req()) for _ in range(3)]
+        assert [pick.deny_status for pick in picks] == [None, None, None]
+
+        fourth = asyncio.create_task(monitor.pick_local(_req()))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not fourth.done()
+        monitor.release(picks[0].hold_id)
+        await picks[0].queue.release()
+        assert (await asyncio.wait_for(fourth, 1)).deny_status is None
+
+        # The shared token pool is still a hard limit next to running work.
+        monitor.release(picks[1].hold_id)
+        await picks[1].queue.release()
+        big = await monitor.pick_local(_req(prompt_uncached=130_000))
+        assert big.deny_status == 429
 
     asyncio.run(scenario())
 

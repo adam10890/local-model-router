@@ -25,7 +25,7 @@ A background poller, off the request path, reads `/props` (`total_slots`, `n_ctx
 3. Decode rate `r(k+1)` is at least the incoming class floor and at least the floor of every running request.
 4. `TTFT = prompt_uncached / pp(k+1)` is within the class SLA.
 
-Class defaults: `high` is 40 tok/s and 4s TTFT, `normal` is 20 tok/s and 10s TTFT, `low` has no floor. Missing measurements fail a check that has a floor. `low` with no running floor does not.
+Class defaults: `high` is 40 tok/s and 4s TTFT, `normal` is 20 tok/s and 10s TTFT, `low` has no floor. A rate that has not been measured does not fail checks 3 or 4: nothing feeds `r` or `pp` yet, so failing them kept every multi-slot server to one request at a time. Live `total_slots` and the KV budget still bound parallel work, and the speed checks start to apply once rates are measured.
 
 Checks 2, 3 and 4 protect running work, so they apply only when `k > 0` or `U > 0`. On an idle slot waiting changes none of them, and refusing there would refuse forever: the packaged 4096-token window equals `M`, and an unmeasured rate stays unmeasured. A prompt that does not fit gets llama-server's own error. The ADR-0026 fanout share still applies to an idle slot. `k` is the larger of the last `/slots` count and the router's own open holds on that slot, and releasing a hold lowers the polled count until the next probe. A slot counts as active from `is_processing`, never from `id_task`, which an idle llama-server slot keeps from its last task.
 
@@ -44,7 +44,7 @@ Rejected: keeping the environment cap as a fallback when `/props` is down, becau
 
 Positive: a slot can run as many requests as the live server and the KV, rate, and TTFT checks allow. Every divert is a named reason. Scribe and pinned harnesses keep their guarantees.
 
-Negative: until the first successful probe the slot queue has no concurrency ceiling, so a burst can over-admit for that window. Two requests can both pass the KV check before either books its tokens. A swap decision refuses the loaded model with `503` and does not itself replace the process. Interactive chat stays on the GPU model even when a CPU lane would be faster.
+Negative: until the first successful probe the slot queue has no concurrency ceiling, so a burst can over-admit for that window. Two requests can both pass the KV check before either books its tokens. Until rates are measured, parallel requests can slow each other below their class floor and the router does not prevent it. A swap decision refuses the loaded model with `503` and does not itself replace the process. Interactive chat stays on the GPU model even when a CPU lane would be faster.
 
 Neutral / follow-up: confirm with `tests/test_capacity_admission.py` and `python tools/adr.py lint`. Review trigger: a second GPU slot that needs its own KV pool, or a measured floor that should replace the class defaults.
 
@@ -54,3 +54,4 @@ Neutral / follow-up: confirm with `tests/test_capacity_admission.py` and `python
 |---|---|---|---|
 | 0.1 | 2026-12-10 | agent | Initial proposal |
 | 0.2 | 2026-12-11 | agent | Idle slots skip checks 2-4; `k` and `U` are per slot; the census ignores `id_task` |
+| 0.3 | 2026-12-11 | Adam, agent | An unmeasured rate no longer refuses parallel work |

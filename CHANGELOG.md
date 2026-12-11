@@ -71,6 +71,11 @@ All notable changes to this project are documented here.
 
 ### Fixed
 
+- A server with several slots runs requests in parallel again. Capacity
+  admission refused a second normal or high priority request with HTTP 429
+  until decode and prefill rates were measured, and nothing measures them yet.
+  Live slots and the KV budget still limit parallel work. Package version
+  `0.22.3`.
 - An idle local slot accepts chat again instead of returning HTTP 429
   `capacity:wait`. The slot census read `id_task`, which llama-server keeps on
   idle slots, so a slot that had served one request counted as busy forever.
