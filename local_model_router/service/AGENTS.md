@@ -116,7 +116,9 @@ point: `__main__.py` (`python -m local_model_router`).
   (defaults 1 / 4). Other local targets use a per-slot queue `local:<slot_id>`
   whose concurrency ceiling is that server's live `total_slots`. Until the
   first successful probe the slot queue does not invent a ceiling, so an
-  unreachable server does not block the request path. Client identity and
+  unreachable server does not block the request path. A request with no token
+  budget next to running work waits up to 120 seconds and is checked again
+  after every finished request, then gets `429 capacity:wait`. Client identity and
   requested role cannot select a lane. `scribe` keeps its dedicated queue.
   A pinned harness never moves to CPU. `/fleet/status` exposes the queues.
   `GET /fleet/capacity` exposes the live snapshot, KV budget, context

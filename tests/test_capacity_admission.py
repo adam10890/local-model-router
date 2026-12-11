@@ -224,11 +224,118 @@ def test_unmeasured_server_fills_its_slots_then_queues():
         await picks[0].queue.release()
         assert (await asyncio.wait_for(fourth, 1)).deny_status is None
 
-        # The shared token pool is still a hard limit next to running work.
-        monitor.release(picks[1].hold_id)
-        await picks[1].queue.release()
-        big = await monitor.pick_local(_req(prompt_uncached=130_000))
-        assert big.deny_status == 429
+    asyncio.run(scenario())
+
+
+async def _idle_server(url, timeout):
+    if url.endswith("/props"):
+        return {"total_slots": 1, "n_ctx": 100_000, "model_path": "m.gguf"}
+    return [{"id": 0, "id_task": 7, "is_processing": False}]
+
+
+async def _settle():
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+async def _done(monitor, pick):
+    """The order ``finish`` uses in the chat route."""
+    monitor.release(pick.hold_id)
+    await pick.queue.release()
+
+
+def test_request_waits_for_token_budget_and_never_overbooks():
+    async def scenario():
+        monitor = _monitor([])
+        monitor.seed_slot("slot_chat", total_slots=3, n_ctx=100_000, role="chat")
+        running = await monitor.pick_local(_req(prompt_uncached=50_000))
+        waiting = [
+            asyncio.create_task(monitor.pick_local(_req(prompt_uncached=50_000)))
+            for _ in range(2)
+        ]
+        await _settle()
+        assert not any(task.done() for task in waiting)
+
+        # Both wake on the release, but only the first one fits.
+        await _done(monitor, running)
+        first = await asyncio.wait_for(waiting[0], 1)
+        await _settle()
+        assert first.deny_status is None
+        assert not waiting[1].done()
+
+        await _done(monitor, first)
+        second = await asyncio.wait_for(waiting[1], 1)
+        assert second.deny_status is None
+        await _done(monitor, second)
+        assert monitor.used_tokens == 0
+        assert second.queue.snapshot()["active"] == 0
+        assert "capacity:wait" not in monitor.reasons
+
+    asyncio.run(scenario())
+
+
+def test_finished_request_triggers_a_live_probe():
+    """Outside work ended too, and only the server knows that."""
+
+    async def scenario():
+        slot = {"id": "slot_chat", "role": "chat", "base_url": "http://127.0.0.1:9/v1"}
+        monitor = _monitor([slot], _idle_server)  # its timer is 30 seconds
+        loop = asyncio.create_task(monitor.run())
+        await _settle()
+        assert monitor._polls == 0
+
+        monitor.seed_slot(
+            "slot_chat", total_slots=3, n_ctx=100_000, active=0, role="chat"
+        )
+        ours = await monitor.pick_local(_req())
+        monitor.seed_slot("slot_chat", active=3)
+        waiting = asyncio.create_task(monitor.pick_local(_req(prompt_uncached=99_000)))
+        await _settle()
+        assert not waiting.done()
+        await _done(monitor, ours)
+        assert (await asyncio.wait_for(waiting, 5)).deny_status is None
+        assert monitor._polls >= 1
+        loop.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_capacity_wait_is_bounded_and_cancellable():
+    async def scenario():
+        monitor = _monitor([])
+        monitor.wait_s = 0.05
+        monitor.seed_slot("slot_chat", total_slots=3, n_ctx=100_000, role="chat")
+        running = await monitor.pick_local(_req(prompt_uncached=50_000))
+
+        refused = await monitor.pick_local(_req(prompt_uncached=50_000))
+        assert (refused.deny_status, refused.deny_code) == (429, "capacity:wait")
+        assert refused.admission.queued_ms >= 40
+        assert monitor.reasons["capacity:wait"] == 1
+
+        monitor.wait_s = 60
+        gone = asyncio.create_task(monitor.pick_local(_req(prompt_uncached=50_000)))
+        await _settle()
+        gone.cancel()
+        await asyncio.wait([gone])
+        assert gone.cancelled()
+
+        # Neither one kept a place in the queue or a token booking.
+        assert running.queue.snapshot()["active"] == 1
+        await _done(monitor, running)
+        assert monitor.used_tokens == 0
+
+    asyncio.run(scenario())
+
+
+def test_request_over_its_fanout_share_is_refused_at_once():
+    """ADR-0026: only a reservation change clears this, not a finished request."""
+
+    async def scenario():
+        monitor = _monitor([])
+        monitor.seed_slot("slot_chat", total_slots=3, n_ctx=100_000, role="chat")
+        monitor.reservations.reserve("pi", ["a", "b", "c"], 600)
+        big = monitor.pick_local(_req(prompt_uncached=50_000))
+        assert (await asyncio.wait_for(big, 1)).deny_status == 429
 
     asyncio.run(scenario())
 
@@ -582,9 +689,10 @@ def test_per_slot_queues_follow_live_ceilings():
     asyncio.run(scenario())
 
 
-def test_pick_local_books_kv_and_refuses_without_hanging():
+def test_pick_local_books_kv_and_waits_for_outside_work():
     async def scenario():
-        monitor = _monitor([])
+        slot = {"id": "slot_chat", "role": "chat", "base_url": "http://127.0.0.1:9/v1"}
+        monitor = _monitor([slot], _idle_server)
         monitor.seed_slot(
             "slot_chat",
             total_slots=2,
@@ -606,10 +714,14 @@ def test_pick_local_books_kv_and_refuses_without_hanging():
         monitor.seed_slot(
             "slot_chat", total_slots=1, n_ctx=100_000, active=1, role="chat"
         )
-        denied = await monitor.pick_local(_req(priority="low", role="chat"))
-        assert denied.deny_status == 429
-        assert denied.deny_code == "capacity:wait"
-        assert monitor.reasons[REASON_PARALLEL] == 1
+        # Another program is using the server: wait for the poller to see it end.
+        waiting = asyncio.create_task(
+            monitor.pick_local(_req(priority="low", role="chat"))
+        )
+        await _settle()
+        assert not waiting.done()
+        await monitor.poll_once()
+        assert (await asyncio.wait_for(waiting, 1)).deny_status is None
 
     asyncio.run(scenario())
 
