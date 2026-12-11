@@ -1,5 +1,37 @@
 # DOX contract — local-model-router (repo root)
 
+This repo runs the DOX framework (upstream: `agent0ai/dox`). `AGENTS.md`
+files are binding contracts for their subtrees; follow them across every edit.
+
+## DOX Rules
+
+Read before editing:
+
+1. Read this file, list every path you will touch, and walk from the root to
+   each one, reading every `AGENTS.md` on the route (follow Child DOX Index
+   entries whose scope contains the path).
+2. The nearest `AGENTS.md` controls local detail; no child may weaken a parent.
+3. Do not rely on memory; re-read the chain in the current session.
+
+Update after editing — every PR runs a DOX pass and updates the DOX tree:
+
+- Update the nearest owning `AGENTS.md` when a change affects purpose, scope,
+  ownership, contracts, workflows, inputs/outputs, permissions, side effects,
+  user preferences, or `AGENTS.md` creation/move/rename/index contents.
+- Update parents when parent-level structure or a Child DOX Index changes;
+  update children when a parent change alters their rules.
+- Delete stale or contradictory text instead of explaining history.
+- The PR's "DOX" section lists the `AGENTS.md` files changed; "none" is allowed
+  only with a one-line reason why no contract moved.
+
+Style: concise, current, operational bullets; broad rules in parents, concrete
+detail in children; no rule duplicated across files unless a scope needs its
+own version. Create a child `AGENTS.md` when a folder becomes a durable
+boundary. Section order: Purpose, Ownership, Local Contracts, Work Guidance,
+Verification, Child DOX Index.
+
+Record durable user behavior preferences here or in the relevant child.
+
 ## Purpose
 
 Imperium is a standalone local-first model router. One OpenAI-compatible gateway in front
@@ -90,11 +122,6 @@ Do not introduce Agent Zero imports or assumptions into this codebase.
 - While a branch is open, new development does not start. A new idea goes into
   the FIFO queue in `docs/future-improvements.md`, which is the only queue; an
   idea that advances one already queued is folded into that entry.
-- Every PR updates the DOX tree. Walk the route from the root to each touched
-  path and bring every `AGENTS.md` on it up to date (ownership, contracts,
-  child index, roadmap). The PR's "DOX" section lists the `AGENTS.md` files
-  it changed; "none" is allowed only with a one-line reason why no contract
-  moved.
 - Agent handoffs between Codex, Claude Code, or humans must name the current
   branch, changed files, verification commands, and unresolved risks.
 - Phase roadmap: (1) ✅ `GET /v1/models` + model aliases; (2) ✅ upstream
@@ -150,17 +177,16 @@ Do not introduce Agent Zero imports or assumptions into this codebase.
 - `local_model_router/service/AGENTS.md` — HTTP surface, auth, forwarding.
 - `local_model_router/helpers/AGENTS.md` — orchestration and routing helpers.
 - `local_model_router/disclosure/AGENTS.md` — task-disclosure policy and matrix.
-- `docs/AGENTS.md` — project documentation and development workflow docs.
-- `tests/AGENTS.md` — test conventions (hermetic, no live fleet).
-
 - `local_model_router/cookbook/AGENTS.md` — GGUF parsing + fit math +
   recommendations.
+- `docs/AGENTS.md` — project documentation; indexes `docs/development/`.
+- `tests/AGENTS.md` — test conventions (hermetic, no live fleet).
 
 Smaller areas without child contracts yet: `routing/` (aliases),
-  `upstreams/`, `apps/`, `harnesses/`, `mcp/` (ported from the plugin; mutating tools gated
-by `MCP_ALLOW_MUTATING_TOOLS`), `a2a/` (card + skills; card is public, skills
-honor the API key), `dashboard/` (single static page at `/ui`; data calls
-carry the user-entered key).
+`upstreams/`, `apps/`, `harnesses/`, `mcp/` (ported from the plugin; mutating
+tools gated by `MCP_ALLOW_MUTATING_TOOLS`), `a2a/` (card + skills; card is
+public, skills honor the API key), `dashboard/` (single static page at `/ui`;
+data calls carry the user-entered key).
 
 ## Architecture Decision Records (binding)
 
