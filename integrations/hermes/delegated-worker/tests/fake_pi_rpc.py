@@ -43,8 +43,10 @@ while True:
         continue
     msg = json.loads(raw.decode("utf-8"))
     kind = msg.get("type")
-    reply(msg, kind)
+    # Note before replying: the dispatcher may kill this process right after
+    # it reads the reply to abort.
     note(kind, msg.get("message", ""))
+    reply(msg, kind)
     if kind == "prompt" and HANG:
         _emit(
             {

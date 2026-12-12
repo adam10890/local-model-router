@@ -212,6 +212,7 @@ class DispatchTests(Base):
         self.assertTrue(any(t.startswith("Step s1 failed") for t in backtrack))
 
     def test_background_launch_then_status(self):
+        self.env["FAKE_MAAKAV_DELAY"] = "1"  # status must wait for the tracker
         rc, out = self.launch("--background", executor="pi", session="slug-bg")
         self.assertEqual(rc, 0)
         self.assertTrue(out["launched"])

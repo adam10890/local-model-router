@@ -119,8 +119,13 @@ def lease_beater(path, interval=30):
     return beat
 
 
-def emit_terminal(directory, status, *, attempt=1, extra=None) -> bool:
-    """Write the one terminal record. A second call loses the race and changes nothing."""
+def emit_terminal(directory, status, *, attempt=1, extra=None, record=True) -> bool:
+    """Write the one terminal record. A second call loses the race and changes nothing.
+
+    With ``record=False`` the winner only claims the job. It writes
+    ``result.json`` itself after maakav and Pen and Paper have the outcome, so
+    ``status`` never reports an ending they have not received.
+    """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -142,6 +147,8 @@ def emit_terminal(directory, status, *, attempt=1, extra=None) -> bool:
         return False
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(json.dumps(payload, ensure_ascii=False))
+    if not record:
+        return True
     result = {
         "status": status,
         "exit_code": payload.get("exit_code"),

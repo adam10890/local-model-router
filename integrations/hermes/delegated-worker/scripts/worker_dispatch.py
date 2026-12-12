@@ -353,7 +353,7 @@ def run_job(mpath):
         "pnp_ok": False,
         "notify_ok": None,
     }
-    if not emit_terminal(jd, status, attempt=attempt, extra=result):
+    if not emit_terminal(jd, status, attempt=attempt, extra=result, record=False):
         return _existing_result(jd, result)
 
     try:
@@ -591,6 +591,7 @@ def cmd_launch(a):
             stderr=subprocess.DEVNULL,
             close_fds=True,
             creationflags=flags,
+            start_new_session=os.name != "nt",  # stop kills the runner's process group
         )
         try:
             body = json.loads(mpath.read_text(encoding="utf-8"))
@@ -687,12 +688,12 @@ def cmd_run_job(a):
             "pnp_ok": False,
             "notify_ok": None,
         }
-        if emit_terminal(jd, "failed", attempt=1, extra=result):
+        emit_terminal(jd, "failed", attempt=1, extra=result)
+        if not (jd / "result.json").is_file():  # it crashed after claiming the job
             fanout_lease.atomic_write(
                 jd / "result.json", json.dumps(result, ensure_ascii=False, indent=2)
             )
-        else:
-            result = _existing_result(jd, result)
+        result = _existing_result(jd, result)
     emit(result)
 
 
