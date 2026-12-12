@@ -6,6 +6,9 @@ All notable changes to this project are documented here.
 
 ### Added
 
+- Hermes plugin `whatsapp-receipt-acks`: a short WhatsApp receipt when Hermes
+  starts a task, and another when a message is queued behind a running task.
+  Tool steps stay hidden. Package version `0.24.1`.
 - A live **Now** page in the dashboard and `GET /fleet/live` show running
   Pi and launch jobs, llama-server slots and reservations, and where Hermes
   and the Pi workers are pinned. Missing sources show as unavailable, not as
