@@ -2,7 +2,9 @@
 
 The main agent (Hermes) is the *orchestrator*: it decides WHAT to do. This
 module is the *resource plane*: it decides whether a new sub-agent terminal may
-run right now, on what pinned model, and kills zombies that stop heartbeating.
+run right now, on what pinned model, and drops zombies whose heartbeat is stale.
+The expiry rule lives in ``helpers/stale_heartbeat.py`` and is the same rule
+the executor uses for fanout leases. This module does not keep a second one.
 It never decides what a sub does.
 
 MVP isolation = **logical terminal**: a registry slot with a pinned model +
@@ -12,6 +14,7 @@ router stays a capacity broker, not the swarm's orchestrator.
 Feature flag = off by default. Enable by dropping a valid ``conf/swarm.yaml``
 with ``enabled: true``.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -24,6 +27,8 @@ from typing import Any, Awaitable, Callable, Optional
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from ..helpers.stale_heartbeat import credit_stall, is_stale
 
 logger = logging.getLogger(__name__)
 
@@ -186,7 +191,9 @@ class SwarmTerminalRegistry:
         async with self._lock:
             # Same lock as the insert: a reused id would overwrite a live slot and
             # leave two subs on one ledger entry (silent over-subscription).
-            terminal_id = (spec.terminal_id or "").strip() or f"swarm-{uuid.uuid4().hex[:12]}"
+            terminal_id = (
+                spec.terminal_id or ""
+            ).strip() or f"swarm-{uuid.uuid4().hex[:12]}"
             if terminal_id in self._terminals:
                 raise SwarmError(
                     "terminal_id_conflict",
@@ -199,7 +206,9 @@ class SwarmTerminalRegistry:
                     400,
                     f"model '{spec.model}' is not available on the fleet",
                 )
-            running = [t for t in self._terminals.values() if t.status in _RUNNING_STATES]
+            running = [
+                t for t in self._terminals.values() if t.status in _RUNNING_STATES
+            ]
             if len(running) >= self._policy.max_swarm_slots:
                 raise SwarmError(
                     "swarm_slots_full",
@@ -223,7 +232,10 @@ class SwarmTerminalRegistry:
 
             now = self._clock()
             # Policy TTL is the ceiling: a client may shorten it, never opt out of reaping.
-            ttl = min(spec.ttl_seconds or self._policy.default_ttl_seconds, self._policy.default_ttl_seconds)
+            ttl = min(
+                spec.ttl_seconds or self._policy.default_ttl_seconds,
+                self._policy.default_ttl_seconds,
+            )
             terminal = SwarmTerminal(
                 terminal_id=terminal_id,
                 base_url=spec.base_url,
@@ -244,7 +256,12 @@ class SwarmTerminalRegistry:
                 callback_url=spec.callback_url,
             )
             self._terminals[terminal.terminal_id] = terminal
-            logger.info("Swarm: spawned terminal %s (model=%s depth=%d)", terminal.terminal_id, terminal.model, terminal.depth)
+            logger.info(
+                "Swarm: spawned terminal %s (model=%s depth=%d)",
+                terminal.terminal_id,
+                terminal.model,
+                terminal.depth,
+            )
             return terminal
 
     async def release(self, terminal_id: str) -> bool:
@@ -271,11 +288,14 @@ class SwarmTerminalRegistry:
         dead: list[str] = []
         async with self._lock:
             for terminal_id, terminal in list(self._terminals.items()):
-                if terminal.status in {TerminalState.releasing.value, TerminalState.dead.value}:
+                if terminal.status in {
+                    TerminalState.releasing.value,
+                    TerminalState.dead.value,
+                }:
                     dead.append(terminal_id)
                     del self._terminals[terminal_id]
                     continue
-                if now - terminal.last_heartbeat > terminal.ttl_seconds:
+                if is_stale(terminal.last_heartbeat, now, terminal.ttl_seconds):
                     dead.append(terminal_id)
                     del self._terminals[terminal_id]
                     logger.info("Swarm: reaped zombie terminal %s", terminal_id)
@@ -296,10 +316,15 @@ class SwarmTerminalRegistry:
             last = now
             try:
                 if stalled > 2 * interval:
-                    logger.warning("Swarm: reaper stalled %.0fs; not charging it to terminals", stalled)
+                    logger.warning(
+                        "Swarm: reaper stalled %.0fs; not charging it to terminals",
+                        stalled,
+                    )
                     async with self._lock:
                         for terminal in self._terminals.values():
-                            terminal.last_heartbeat = min(now, terminal.last_heartbeat + stalled)
+                            terminal.last_heartbeat = credit_stall(
+                                terminal.last_heartbeat, now, stalled
+                            )
                 await self.sweep(now)
             except Exception:
                 logger.exception("Swarm: sweep failed; reaper keeps running")
@@ -341,22 +366,34 @@ async def _demo() -> None:
     policy = SwarmPolicy(enabled=True, max_swarm_slots=2)
     reg = build_registry(policy, FakeCap(), clock=clock)
 
-    s1 = await reg.spawn(SwarmTerminalSpec(base_url="http://127.0.0.1:8000/v1", model="qwen3.5:9b", task_meta={"task": "review"}))
+    s1 = await reg.spawn(
+        SwarmTerminalSpec(
+            base_url="http://127.0.0.1:8000/v1",
+            model="qwen3.5:9b",
+            task_meta={"task": "review"},
+        )
+    )
     assert s1.status == TerminalState.ready.value and s1.depth == 1
 
-    s2 = await reg.spawn(SwarmTerminalSpec(base_url="http://127.0.0.1:8000/v1", model="nomic-embed"))
+    s2 = await reg.spawn(
+        SwarmTerminalSpec(base_url="http://127.0.0.1:8000/v1", model="nomic-embed")
+    )
     assert reg.snapshot()["running"] == 2
 
     # third spawn over the 2-slot cap
     try:
-        await reg.spawn(SwarmTerminalSpec(base_url="http://127.0.0.1:8000/v1", model="qwen3.5:9b"))
+        await reg.spawn(
+            SwarmTerminalSpec(base_url="http://127.0.0.1:8000/v1", model="qwen3.5:9b")
+        )
         raise AssertionError("expected swarm_slots_full")
     except SwarmError as exc:
         assert exc.code == "swarm_slots_full"
 
     # unknown model rejected
     try:
-        await reg.spawn(SwarmTerminalSpec(base_url="http://127.0.0.1:8000/v1", model="nope"))
+        await reg.spawn(
+            SwarmTerminalSpec(base_url="http://127.0.0.1:8000/v1", model="nope")
+        )
         raise AssertionError("expected model_unavailable")
     except SwarmError as exc:
         assert exc.code == "model_unavailable"
@@ -374,7 +411,9 @@ async def _demo() -> None:
     # disabled policy refuses everything
     off = build_registry(SwarmPolicy(enabled=False), FakeCap(), clock=clock)
     try:
-        await off.spawn(SwarmTerminalSpec(base_url="http://127.0.0.1:8000/v1", model="qwen3.5:9b"))
+        await off.spawn(
+            SwarmTerminalSpec(base_url="http://127.0.0.1:8000/v1", model="qwen3.5:9b")
+        )
         raise AssertionError("expected swarm_disabled")
     except SwarmError as exc:
         assert exc.code == "swarm_disabled"

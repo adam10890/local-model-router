@@ -24,6 +24,8 @@ async health checks.
   unknown compute demand `C(M, T, N)` (VRAM/RAM footprint, hybrid/MoE/SWA KV
   and recurrent state, active-expert union scaling, throughput, wall-clock
   latency, and multi-slot terminal placement). Server-agnostic and stdlib-only.
+- `stale_heartbeat.py` — the one stale-heartbeat rule. Fanout leases and
+  swarm terminals both use it; neither keeps a second comparison.
 - `stats_tracker.py` — failover event recording.
 - `compute_monitor.py` — local GPU, CPU, RAM, and active-console input age.
 - `tier_observation.py` — read-only tier proposals from fresh readings,

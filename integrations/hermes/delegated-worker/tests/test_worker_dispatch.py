@@ -3,6 +3,7 @@
 pnp, maakav and the worker CLIs are fakes in tests/, state in a temporary data dir. The
 disclosure gate runs for real against this repo (local code only). No network, no real stores.
 """
+
 import http.server
 import json
 import os
@@ -66,16 +67,38 @@ class Base(unittest.TestCase):
         self.cid = self.maakav("add", "--title", "Test commitment")["commitment_id"]
 
     def maakav(self, *args):
-        p = subprocess.run([sys.executable, str(MAAKAV), *args], env=self.env, capture_output=True, timeout=300)
+        p = subprocess.run(
+            [sys.executable, str(MAAKAV), *args],
+            env=self.env,
+            capture_output=True,
+            timeout=300,
+        )
         return json.loads(p.stdout.decode("utf-8"))
 
     def dispatch(self, *args):
-        p = subprocess.run([sys.executable, str(DISPATCH), *args], env=self.env, capture_output=True, timeout=600)
+        p = subprocess.run(
+            [sys.executable, str(DISPATCH), *args],
+            env=self.env,
+            capture_output=True,
+            timeout=600,
+        )
         return p.returncode, json.loads(p.stdout.decode("utf-8"))
 
     def launch(self, *extra, executor="auto", task=CLEAN_TASK, session=None):
-        args = ["launch", "--executor", executor, "--task", task, "--acceptance", CLEAN_ACCEPT,
-                "--target-dir", str(self.target), "--commitment-id", self.cid, *extra]
+        args = [
+            "launch",
+            "--executor",
+            executor,
+            "--task",
+            task,
+            "--acceptance",
+            CLEAN_ACCEPT,
+            "--target-dir",
+            str(self.target),
+            "--commitment-id",
+            self.cid,
+            *extra,
+        ]
         if session:
             args += ["--pnp-session", session]
         return self.dispatch(*args)
@@ -85,18 +108,25 @@ class Base(unittest.TestCase):
         return next(c for c in data["commitments"] if c["commitment_id"] == self.cid)
 
     def pnp_session(self, name):
-        return json.loads(self.state.read_text(encoding="utf-8"))["sessions"][name]["sections"]
+        return json.loads(self.state.read_text(encoding="utf-8"))["sessions"][name][
+            "sections"
+        ]
 
     def marker_lines(self):
         if not self.marker.exists():
             return []
-        return [json.loads(line) for line in self.marker.read_text(encoding="utf-8").splitlines()]
+        return [
+            json.loads(line)
+            for line in self.marker.read_text(encoding="utf-8").splitlines()
+        ]
 
 
 class DispatchTests(Base):
     def test_personal_brief_blocked_for_claude(self):
         for extra in ([], ["--approve-cloud"]):
-            rc, out = self.launch(*extra, executor="claude", task="Summarize about_user preferences")
+            rc, out = self.launch(
+                *extra, executor="claude", task="Summarize about_user preferences"
+            )
             self.assertEqual(rc, 3)
             self.assertTrue(out["blocked_by_disclosure"])
             self.assertFalse(out["overridable"])
@@ -106,7 +136,9 @@ class DispatchTests(Base):
     def test_operator_markers_block_cloud(self):
         self.env["WORKER_PERSONAL_MARKERS"] = "secretproject"
         for extra in ([], ["--approve-cloud"]):
-            rc, out = self.launch(*extra, executor="claude", task="Refactor secretproject parser")
+            rc, out = self.launch(
+                *extra, executor="claude", task="Refactor secretproject parser"
+            )
             self.assertEqual(rc, 3)
             self.assertFalse(out["overridable"])
             self.assertIn("path_marker:operator_marker", out["reason_codes"])
@@ -114,7 +146,9 @@ class DispatchTests(Base):
         self.env.pop("WORKER_PERSONAL_MARKERS")
         self.env["PERSONAL_DASHBOARD_REPO"] = str(self.data.parent / "tracker-repo")
         for extra in ([], ["--approve-cloud"]):
-            rc, out = self.launch(*extra, executor="claude", task="Refactor tracker-repo parser")
+            rc, out = self.launch(
+                *extra, executor="claude", task="Refactor tracker-repo parser"
+            )
             self.assertEqual(rc, 3)
             self.assertFalse(out["overridable"])
             self.assertIn("path_marker:personal_workspace", out["reason_codes"])
@@ -122,7 +156,9 @@ class DispatchTests(Base):
 
     def test_secret_brief_never_overridable(self):
         for extra in ([], ["--approve-cloud"]):
-            rc, out = self.launch(*extra, executor="claude", task=f"Call the API with key {TOKEN}")
+            rc, out = self.launch(
+                *extra, executor="claude", task=f"Call the API with key {TOKEN}"
+            )
             self.assertEqual(rc, 3)
             self.assertFalse(out["overridable"])
             self.assertNotIn(TOKEN, json.dumps(out, ensure_ascii=False))
@@ -136,17 +172,25 @@ class DispatchTests(Base):
         self.assertEqual((rc, out["executor"]), (0, "claude"))
         rc, out = self.launch()
         self.assertEqual((rc, out["executor"]), (0, "pi"))
-        self.assertEqual([m["name"] for m in self.marker_lines()], ["pi", "claude", "pi"])
+        self.assertEqual(
+            [m["name"] for m in self.marker_lines()], ["pi", "claude", "pi"]
+        )
         self.assertIn("parses CSV rows", self.marker_lines()[1]["stdin"])
-        pi_argv = self.marker_lines()[2]["argv"]  # pi.cmd goes through cmd.exe: brief text must not be in argv
-        self.assertTrue(pi_argv[0].startswith("@") and pi_argv[0].endswith("brief.md"))
-        self.assertFalse(any("CSV" in arg for arg in pi_argv))
+        pi = self.marker_lines()[
+            2
+        ]  # brief text rides the RPC prompt, never argv (pi.cmd / cmd.exe)
+        self.assertIn("parses CSV rows", pi["stdin"])
+        self.assertIn("--mode", pi["argv"])
+        self.assertNotIn("-p", pi["argv"])
+        self.assertFalse(any("CSV" in arg for arg in pi["argv"]))
 
     def test_lifecycle_done_and_failed(self):
         rc, out = self.launch(executor="pi", session="slug-ok")
         self.assertEqual((rc, out["status"], out["exit_code"]), (0, "done", 0))
         stored = self.stored()
-        self.assertEqual((stored["agent_status"], stored["pnp_session"]), ("done", "slug-ok"))
+        self.assertEqual(
+            (stored["agent_status"], stored["pnp_session"]), ("done", "slug-ok")
+        )
         self.assertIn("pnp:slug-ok", stored["completion_evidence"])
         sections = self.pnp_session("slug-ok")
         self.assertIn({"step_id": "s1", "status": "done"}, sections["execution_log"])
@@ -156,7 +200,9 @@ class DispatchTests(Base):
         rc, out = self.launch(executor="pi", session="slug-bad")
         self.assertEqual((out["status"], out["exit_code"]), ("failed", 1))
         self.assertEqual(self.stored()["agent_status"], "failed")
-        backtrack = [e.get("content", "") for e in self.pnp_session("slug-bad")["backtrack"]]
+        backtrack = [
+            e.get("content", "") for e in self.pnp_session("slug-bad")["backtrack"]
+        ]
         self.assertTrue(any(t.startswith("Step s1 failed") for t in backtrack))
 
     def test_background_launch_then_status(self):
@@ -199,26 +245,47 @@ class ScribeTests(Base):
         return f"http://127.0.0.1:{srv.server_address[1]}/chat"
 
     def test_scribe_failures_skipped_success_used(self):
-        pnp_env = {"PNP_CMD": self.env["PNP_CMD"], "FAKE_PNP_STATE": self.env["FAKE_PNP_STATE"]}
+        pnp_env = {
+            "PNP_CMD": self.env["PNP_CMD"],
+            "FAKE_PNP_STATE": self.env["FAKE_PNP_STATE"],
+        }
         with mock.patch.dict(os.environ, pnp_env):
             scribe_sink.init_work_page("scribe-test", "cid-1", "Goal text", [], ["s1"])
             for status in (503, 429):
                 url = self.serve(status, '{"error": "busy"}')
                 with mock.patch.dict(os.environ, {"SCRIBE_URL": url}):
-                    r = scribe_sink.record_worker_outcome("scribe-test", "s1", "pi", "done", "Finished.", [],
-                                                          use_scribe_model=True)
+                    r = scribe_sink.record_worker_outcome(
+                        "scribe-test",
+                        "s1",
+                        "pi",
+                        "done",
+                        "Finished.",
+                        [],
+                        use_scribe_model=True,
+                    )
                 self.assertFalse(r["scribe_used"])
                 self.assertTrue(r["ok"])
-            url = self.serve(200, json.dumps({"choices": [{"message": {"content": "note"}}]}))
+            url = self.serve(
+                200, json.dumps({"choices": [{"message": {"content": "note"}}]})
+            )
             with mock.patch.dict(os.environ, {"SCRIBE_URL": url}):
-                r = scribe_sink.record_worker_outcome("scribe-test", "s1", "pi", "done", "Finished.", [],
-                                                      use_scribe_model=True)
+                r = scribe_sink.record_worker_outcome(
+                    "scribe-test",
+                    "s1",
+                    "pi",
+                    "done",
+                    "Finished.",
+                    [],
+                    use_scribe_model=True,
+                )
             self.assertTrue(r["scribe_used"])
         sections = self.pnp_session("scribe-test")
         findings = [e["content"] for e in sections["findings"] if "content" in e]
         self.assertEqual(len(findings), 4)  # three outcome notes plus one Scribe note
         self.assertIn("Scribe note: note", findings)
-        self.assertEqual(sum(1 for e in sections["execution_log"] if e.get("status") == "done"), 1)
+        self.assertEqual(
+            sum(1 for e in sections["execution_log"] if e.get("status") == "done"), 1
+        )
 
 
 if __name__ == "__main__":

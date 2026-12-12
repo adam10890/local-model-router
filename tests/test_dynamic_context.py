@@ -443,6 +443,9 @@ def test_fanout_reserves_isolates_records_and_releases(tmp_path, monkeypatch):
         assert argv[argv.index("--model") + 1] == "local"
         assert "lmm-coding" not in argv
         assert "--no-session" in argv and "-ne" in argv and "--tools" in argv
+        assert argv[argv.index("--mode") + 1] == "rpc"
+        assert "-p" not in argv
+        assert not any(arg.startswith("@") for arg in argv)
         return 0, "ok"
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-cloud-should-not-pass")
@@ -454,9 +457,10 @@ def test_fanout_reserves_isolates_records_and_releases(tmp_path, monkeypatch):
         release=release,
         spawn=spawn,
         refresh_s=0,
+        capacity=lambda: worker_dispatch.admitting_snapshot(),
     )
-    assert calls["reserve"] == [("job", ["a", "b"], worker_dispatch.FANOUT_TTL_S)]
-    assert calls["reserve"][0][2] > worker_dispatch.TIMEOUT_S
+    assert calls["reserve"] == [("job", ["a", "b"], worker_dispatch.LEASE_TTL_S)]
+    assert calls["reserve"][0][2] < worker_dispatch.TIMEOUT_S
     assert calls["release"] == [("job", "a"), ("job", "b")]
     assert len({item[1] for item in calls["spawn"]}) == 2
     assert result["ok"] is True
@@ -489,6 +493,7 @@ def test_fanout_releases_when_setup_fails(tmp_path, monkeypatch):
             release=release,
             spawn=lambda *_args: (0, "ok"),
             refresh_s=0,
+            capacity=lambda: worker_dispatch.admitting_snapshot(),
         )
     except Exception:
         pass
@@ -511,7 +516,10 @@ def test_fanout_pages_overlap_and_secrets_stay_on_local_pi(tmp_path, monkeypatch
     def spawn(argv, env, cwd):
         assert "OPENAI_API_KEY" not in env
         models = json.loads((Path(cwd) / "models.json").read_text(encoding="utf-8"))
-        assert models["providers"]["imperium"]["baseUrl"] == "http://127.0.0.1:9100/harnesses/pi/v1"
+        assert (
+            models["providers"]["imperium"]["baseUrl"]
+            == "http://127.0.0.1:9100/harnesses/pi/v1"
+        )
         assert argv[argv.index("--provider") + 1] == "imperium"
         with lock:
             overlap["active"] += 1
@@ -530,6 +538,7 @@ def test_fanout_pages_overlap_and_secrets_stay_on_local_pi(tmp_path, monkeypatch
         release=lambda *_args: None,
         spawn=spawn,
         refresh_s=0,
+        capacity=lambda: worker_dispatch.admitting_snapshot(),
     )
     assert overlap["max"] >= 2
     assert all(item["reason_codes"] for item in result["workers"])
@@ -547,9 +556,12 @@ def test_fanout_pages_overlap_and_secrets_stay_on_local_pi(tmp_path, monkeypatch
         release=lambda *_args: None,
         spawn=spawn,
         refresh_s=0,
+        capacity=lambda: worker_dispatch.admitting_snapshot(),
     )
     assert secret["workers"][0]["status"] == "done"
-    assert any("secret_pattern" in code for code in secret["workers"][0]["reason_codes"])
+    assert any(
+        "secret_pattern" in code for code in secret["workers"][0]["reason_codes"]
+    )
     assert "route:pi_local_only" in secret["workers"][0]["reason_codes"]
 
 
@@ -629,14 +641,19 @@ def test_fanout_release_waits_out_a_late_refresh(tmp_path, monkeypatch):
     def release(group, member):
         order.append("release")
 
+    def spawn(*_args):
+        time.sleep(0.2)
+        return 0, "ok"
+
     worker_dispatch.run_fanout(
         "race",
         ["a"],
         jobs_root=tmp_path / "jobs",
         reserve=reserve,
         release=release,
-        spawn=lambda *_args: (0, "ok"),
+        spawn=spawn,
         refresh_s=0.05,
+        capacity=lambda: worker_dispatch.admitting_snapshot(),
     )
     assert "refresh" in order
     assert order.index("release") > order.index("refresh")
@@ -662,6 +679,7 @@ def test_fanout_releases_when_reserve_times_out(tmp_path, monkeypatch):
             release=release,
             spawn=lambda *_args: (0, "ok"),
             refresh_s=0,
+            capacity=lambda: worker_dispatch.admitting_snapshot(),
         )
     except TimeoutError:
         pass
@@ -672,6 +690,8 @@ def test_launch_pi_argv_pins_the_local_provider():
     argv = worker_dispatch.base_argv("pi", "opus")
     assert argv[argv.index("--provider") + 1] == "imperium"
     assert argv[argv.index("--model") + 1] == "local"
+    assert argv[argv.index("--mode") + 1] == "rpc"
+    assert "-p" not in argv
 
 
 def test_hermes_sync_returns_before_the_restart_finishes():

@@ -6,6 +6,14 @@ All notable changes to this project are documented here.
 
 ### Added
 
+- Fanout workers keep a 120-second lease (owner pid, heartbeat, attempt) that
+  the dispatcher refreshes. A dead owner or an expired heartbeat releases the
+  reservation. Pi fanout and Pi launch use `pi --mode rpc`, so `stop` can
+  abort the turn and kill the process tree, and `steer` / `follow-up` can
+  reach a live worker. Fanout checks `GET /fleet/capacity` before spawn.
+  Each job writes one terminal record. `list-jobs` counts unreadable
+  manifests and reports a lower bound. Proposed ADR-0027. Package version
+  `0.23.0`.
 - Reply speed is measured per slot. The router reads llama-server `timings`
   from each finished local reply, streamed or not, and `GET /fleet/capacity`
   shows reading and writing tok/s by the number of parallel requests under
