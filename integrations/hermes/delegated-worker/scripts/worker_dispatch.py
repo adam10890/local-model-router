@@ -408,8 +408,8 @@ def run_job(mpath):
             m["notify"],
             safe_text(f"[#{m['short_id']}] {m['executor']} {status}: {summary}"),
         )
-    (jd / "result.json").write_text(
-        json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+    fanout_lease.atomic_write(
+        jd / "result.json", json.dumps(result, ensure_ascii=False, indent=2)
     )
     return result
 
@@ -566,9 +566,7 @@ def cmd_launch(a):
         "created_at": now(),
     }
     mpath = jd / "manifest.json"
-    mpath.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    fanout_lease.atomic_write(mpath, json.dumps(manifest, ensure_ascii=False, indent=2))
     receipt = {
         "job_id": job,
         "commitment_id": cid,
@@ -598,8 +596,8 @@ def cmd_launch(a):
             body = json.loads(mpath.read_text(encoding="utf-8"))
             body["runner_pid"] = proc.pid
             body["state"] = "running"
-            mpath.write_text(
-                json.dumps(body, ensure_ascii=False, indent=2), encoding="utf-8"
+            fanout_lease.atomic_write(
+                mpath, json.dumps(body, ensure_ascii=False, indent=2)
             )
         except (OSError, ValueError):
             pass
@@ -690,8 +688,8 @@ def cmd_run_job(a):
             "notify_ok": None,
         }
         if emit_terminal(jd, "failed", attempt=1, extra=result):
-            (jd / "result.json").write_text(
-                json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+            fanout_lease.atomic_write(
+                jd / "result.json", json.dumps(result, ensure_ascii=False, indent=2)
             )
         else:
             result = _existing_result(jd, result)
@@ -1183,7 +1181,7 @@ def run_fanout(
                 directory = root / member
                 if (directory / "manifest.json").is_file():
                     emit_terminal(
-                        directory, "cancelled", attempt=0, extra={"reason": "capacity"}
+                        directory, "cancelled", attempt=1, extra={"reason": "capacity"}
                     )
             raise FanoutError("capacity_refused", denied.message) from None
         live = [member for member in members if _member_active(root / member)]
@@ -1534,46 +1532,57 @@ def cmd_stop(a):
             if match is None or not match.get("job_dir"):
                 raise FanoutError("worker_not_found", "No job matches that id.")
             directory = Path(match["job_dir"])
-            if (
-                not (directory / "terminal.json").is_file()
-                and not (directory / "result.json").is_file()
-            ):
-                (directory / "stop.request").write_text("stop\n", encoding="utf-8")
-                lease = _read_json(directory / "lease.json") or {}
-                pid = lease.get("worker_pid") or match.get("runner_pid")
-                deadline = time.monotonic() + 2
-                while (
-                    time.monotonic() < deadline
-                    and not (directory / "terminal.json").is_file()
-                ):
-                    if pid and not pi_rpc.pid_alive(pid):
-                        break
-                    time.sleep(0.05)
-                if (
-                    pid
-                    and not (directory / "terminal.json").is_file()
-                    and not (directory / "result.json").is_file()
-                ):
-                    pi_rpc.kill_process_tree(pid)
-            else:
-                lease = _read_json(directory / "lease.json") or {}
-            wrote = emit_terminal(
-                directory,
-                "cancelled",
-                attempt=int((lease or {}).get("attempt") or match.get("attempt") or 1),
+            manifest = _read_json(directory / "manifest.json") or match
+            existing = _read_json(directory / "terminal.json") or _read_json(
+                directory / "result.json"
             )
-            if wrote:
-                _tracker_cancelled(
-                    match,
-                    session=match.get("pnp_session") or match.get("group"),
-                    step=match.get("step_id") or match.get("member") or "s1",
+            ended = existing.get("status") if isinstance(existing, dict) else None
+            if ended and ended != "cancelled":
+                result = {
+                    "ok": True,
+                    "status": ended,
+                    "job_id": a.job_id,
+                    "terminal": False,
+                }
+            else:
+                if ended is None:
+                    (directory / "stop.request").write_text("stop\n", encoding="utf-8")
+                    lease = _read_json(directory / "lease.json") or {}
+                    pid = lease.get("worker_pid") or match.get("runner_pid")
+                    deadline = time.monotonic() + 2
+                    while (
+                        time.monotonic() < deadline
+                        and not (directory / "terminal.json").is_file()
+                    ):
+                        if pid and not pi_rpc.pid_alive(pid):
+                            break
+                        time.sleep(0.05)
+                    if (
+                        pid
+                        and not (directory / "terminal.json").is_file()
+                        and not (directory / "result.json").is_file()
+                    ):
+                        pi_rpc.kill_process_tree(pid)
+                else:
+                    lease = _read_json(directory / "lease.json") or {}
+                wrote = emit_terminal(
+                    directory,
+                    "cancelled",
+                    attempt=int(
+                        (lease or {}).get("attempt") or manifest.get("attempt") or 1
+                    ),
                 )
-            result = {
-                "ok": True,
-                "status": "cancelled",
-                "job_id": a.job_id,
-                "terminal": wrote,
-            }
+                _tracker_cancelled(
+                    manifest,
+                    session=manifest.get("pnp_session") or manifest.get("group"),
+                    step=manifest.get("step_id") or manifest.get("member") or "s1",
+                )
+                result = {
+                    "ok": True,
+                    "status": "cancelled",
+                    "job_id": a.job_id,
+                    "terminal": wrote,
+                }
         else:
             result = stop_member(a.group, a.member)
     except FanoutError as exc:

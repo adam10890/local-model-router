@@ -348,16 +348,23 @@ def assess_capacity(snapshot, count):
             f"Fanout asked for {count} workers and the server has only {total} slots.",
         )
     try:
-        repo = str(Path(__file__).resolve().parents[4])
-        if repo not in sys.path:
-            sys.path.insert(0, repo)
         from local_model_router.service.capacity import (
             CapacityRequest,
             CapacityView,
             can_admit_parallel,
         )
-    except Exception:
-        return False, True, no_pool
+    except ImportError:
+        repo = str(repo_root())
+        if repo not in sys.path:
+            sys.path.insert(0, repo)
+        try:
+            from local_model_router.service.capacity import (
+                CapacityRequest,
+                CapacityView,
+                can_admit_parallel,
+            )
+        except Exception:
+            return False, True, no_pool
     used = kv.get("used_tokens") or 0
     if isinstance(used, bool) or not isinstance(used, int):
         used = 0

@@ -11,9 +11,14 @@ All notable changes to this project are documented here.
   reservation. Pi fanout and Pi launch use `pi --mode rpc`, so `stop` can
   abort the turn and kill the process tree, and `steer` / `follow-up` can
   reach a live worker. Fanout checks `GET /fleet/capacity` before spawn.
-  Each job writes one terminal record. `list-jobs` counts unreadable
-  manifests and reports a lower bound. Proposed ADR-0027. Package version
-  `0.23.0`.
+  Each job writes one terminal record. Pi's last answer is the job output, so
+  `BLOCKED:` still works. `stop` sends abort before it kills, never kills a
+  job that already ended, and records `cancelled` in maakav and Pen & Paper.
+  A live owner is not treated as stale after host sleep. A fanout group name
+  can run again after its run ended, and a second live run of that name is
+  refused.
+  `list-jobs` counts unreadable manifests and reports a lower bound. Proposed
+  ADR-0027. Package version `0.23.0`.
 - Reply speed is measured per slot. The router reads llama-server `timings`
   from each finished local reply, streamed or not, and `GET /fleet/capacity`
   shows reading and writing tok/s by the number of parallel requests under

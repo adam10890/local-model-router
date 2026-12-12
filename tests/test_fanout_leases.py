@@ -654,7 +654,10 @@ def test_lease_helpers_outside_the_repo_and_small_guards(tmp_path, monkeypatch):
     script.write_text(
         "import fanout_lease\n"
         "print(fanout_lease.repo_root())\n"
-        "print(fanout_lease._is_stale(0, 10, 120))\n",
+        "print(fanout_lease._is_stale(0, 10, 120))\n"
+        "ok, fail_fast, _message = fanout_lease.assess_capacity(\n"
+        "    fanout_lease.admitting_snapshot(), 1)\n"
+        "print(ok, fail_fast)\n",
         encoding="utf-8",
     )
     env = os.environ.copy()
@@ -671,6 +674,7 @@ def test_lease_helpers_outside_the_repo_and_small_guards(tmp_path, monkeypatch):
     printed = done.stdout.splitlines()
     assert printed[0] == str(ROOT)
     assert printed[1] == "False"
+    assert printed[2] == "True False"
 
     code, text = pi_rpc.run_prompt(
         [sys.executable, str(FAKE_PI), "hang"],
