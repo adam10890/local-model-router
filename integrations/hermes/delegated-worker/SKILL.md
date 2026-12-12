@@ -1,6 +1,6 @@
 ---
 name: delegated-worker
-version: 0.3.0
+version: 0.4.0
 description: >
   Dispatch multi-step coding/research/debug work from chat to a privacy-gated background CLI worker (local Pi by default; Claude/Codex only after the disclosure gate), tracked in maakav (personal task tracker) and Pen & Paper.
 tags: [workers, delegation, privacy, pnp, commitments]
@@ -52,12 +52,18 @@ Environment variables (all optional unless noted):
 - `SCRIBE_URL`: Scribe harness endpoint (default `http://127.0.0.1:9000/harnesses/scribe/v1/chat/completions`).
 - `IMPERIUM_API_KEY`: bearer key for the router, if it requires authentication. Never write it into a file.
 
-Parallel Pi work uses `fanout`. It reserves a shared context budget, gives every page its own `PI_CODING_AGENT_DIR`, and releases the reservation when the group finishes. Solo Hermes is unchanged: with no reservation it keeps the full window.
+Parallel Pi work uses `fanout`. It checks `GET /fleet/capacity` before spawning. If the model is asleep, the pool is unknown, or the group is larger than the server, it stops with a plain message. If the slots are only busy, it waits (default 120 seconds) and says what it is waiting for. It then reserves a shared context budget, gives every page its own `PI_CODING_AGENT_DIR`, and releases the reservation when the group finishes. Solo Hermes is unchanged: with no reservation it keeps the full window.
+
+The reservation TTL is 120 seconds. The dispatcher refreshes it, and each member has a lease file (owner pid, heartbeat, attempt) beside the job. A dead owner or an expired heartbeat releases that reservation on the next scan. A dead worker with no result is `dead` or `stale`, not `running`. `list-jobs` counts unreadable manifests and marks the census as a lower bound when any were skipped.
 
 ```
 python <skill-dir>/scripts/worker_dispatch.py fanout --group <job> --pages a,b,c
+python <skill-dir>/scripts/worker_dispatch.py stop --group <job> --member a
+python <skill-dir>/scripts/worker_dispatch.py steer --group <job> --member a --message "Look at the tests first"
 ```
 
-Each worker runs `pi -p --no-session -ne --tools read,edit,write,bash --append-system-prompt sys.md @brief.md` against `http://127.0.0.1:9000/harnesses/pi/v1` with `x-agent-id` and `x-parallel-group`. `contextWindow` is the budget returned by the reservation. Outcomes go to Pen & Paper. Do not pin Pi at the CPU utility model.
+Each worker runs `pi --mode rpc` (not a blocking `pi -p`) against `http://127.0.0.1:9000/harnesses/pi/v1` with `x-agent-id` and `x-parallel-group`. The brief is one RPC `prompt` record, not an argv token. `stop` sends `abort`, kills the process tree (`taskkill /T /F` on Windows), and releases the lease. `steer` and `follow-up` queue a message for the live turn. `contextWindow` is the budget returned by the reservation. A job has an attempt count; the default is one try, and `--max-attempts` retries a failed attempt. Every job writes one terminal record: `done`, `failed`, `blocked`, `cancelled`, `dead`, or `stale`. Outcomes go to Pen & Paper. Do not pin Pi at the CPU utility model.
 
-Files: `scripts/worker_dispatch.py` (launch, fanout, status, list-jobs), `scripts/scribe_sink.py` (PnP work page, brief packing, outcome recording). Tests: `python -m unittest discover -s tests -v` from this folder. The tests are hermetic: they use `tests/fake_pnp.py`, `tests/fake_worker.py` and `tests/fake_maakav.py`.
+Cloud keys stay off the child environment. `ROUTER_API_KEY` defaults when it is unset. `pi.cmd` is resolved with `shutil.which`.
+
+Files: `scripts/worker_dispatch.py` (launch, fanout, stop, steer, follow-up, status, list-jobs), `scripts/pi_rpc.py` (Pi JSONL RPC), `scripts/fanout_lease.py` (leases and the capacity gate), `scripts/scribe_sink.py` (PnP work page, brief packing, outcome recording). Tests: `python -m unittest discover -s tests -v` from this folder. The tests are hermetic: they use `tests/fake_pnp.py`, `tests/fake_worker.py`, `tests/fake_pi_rpc.py` and `tests/fake_maakav.py`.

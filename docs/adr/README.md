@@ -30,3 +30,4 @@
 | 0024 | [Deterministic harness triggers for GPU and CPU standby](0024-deterministic-harness-triggers-for-gpu-and-cpu-standby.md) | Proposed Amends [0015](0015-hermes-gpu-session-swap.md) | 2026-12-07 |
 | 0025 | [Live capacity admission replaces the fixed local cap](0025-live-capacity-admission.md) | Proposed | 2026-12-10 |
 | 0026 | [Dynamic context budget for solo Hermes and Pi fanout](0026-dynamic-context-fanout.md) | Proposed Amends [0025](0025-live-capacity-admission.md) | 2026-12-10 |
+| 0027 | [Durable fanout leases and steerable Pi workers](0027-durable-fanout-leases-and-steerable-pi-workers.md) | Proposed Amends [0026](0026-dynamic-context-fanout.md) | 2026-12-12 |
