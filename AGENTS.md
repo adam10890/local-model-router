@@ -60,6 +60,10 @@ Do not introduce Agent Zero imports or assumptions into this codebase.
   GGUF identity dynamically from the live slot.
 - Config previews and telemetry must redact secrets and never include prompt
   bodies.
+- This repository is public. Never commit personal or machine-local data:
+  real user paths, emails, phone numbers, WhatsApp IDs, LAN addresses or
+  machine names. Use placeholders (`C:\Users\someone`, `example.invalid`).
+  `tests/test_repo_hygiene.py` enforces this.
 - Task handoffs are disclosure decisions: content class caps the least-trusted
   executor allowed (`docs/task-disclosure.md`). Undeclared executors resolve to
   the least-trusted tier, and disclosure findings never quote matched text.

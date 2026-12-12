@@ -33,18 +33,64 @@ logs/
 *.sqlite3
 *.db
 
-# Secrets
+# Secrets and credentials. This repo is public: anything committed is published.
 .env
+.env.*
+!.env.example
 *.key
 *.token
+*.pem
+*.p12
+*.pfx
+*.ppk
+id_rsa*
+id_ed25519*
+credentials*.json
+secrets.json
+secrets.y*ml
+*.secret
+*.secrets
+
+# Machine-local runtime state, wherever IMPERIUM_HOME or a worker points
+.imperium/
+state/
+jobs/
+*.jsonl
+*.bak
+*.orig
+*.rej
+*.tmp
+
+# Model weights
+*.safetensors
+*.onnx
+*.pt
+*.pth
+
+# Node (integrations/pi)
+node_modules/
+*.tsbuildinfo
+
+# Agent and editor local settings
+.claude/settings.local.json
+.claude/worktrees/
+CLAUDE.local.md
+.cursor/
+.idea/
+.vscode/
+*.swp
+*~
 
 # OS / editor
 .DS_Store
 Thumbs.db
+desktop.ini
+$RECYCLE.BIN/
 codex-clipboard-*.png
 Screenshot*.png
+צילום מסך*.png
 screenshots/
-output/playwright/
+output/
 
 # Coverage artifacts from local gate runs
 .coverage
