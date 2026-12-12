@@ -89,6 +89,13 @@ All notable changes to this project are documented here.
 
 ### Fixed
 
+- Imperium starts again after a Windows reboot. `STOP.bat` used to disable the
+  `Imperium_Router` autostart task for good; it now pauses it for the session,
+  and the next sign-in, boot, or `START.bat` starts Imperium. `START.bat`
+  turns autostart back on, `-Action off` is the only persistent off, and the
+  launcher `scripts/imperium_autostart.ps1` is now in the repository and the
+  Windows bundle. Package version `0.23.1`.
+
 - Capacity admission books realistic request sizes. A request without an output
   limit was booked as 256 output tokens even when the router forwards a default
   of 16,384; tool definitions and tool calls were not counted; and Hebrew text
