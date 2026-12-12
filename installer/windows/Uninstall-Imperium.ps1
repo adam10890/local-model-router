@@ -23,6 +23,11 @@ $Python = Join-Path $Target "runtime\python\python.exe"
 if (Test-Path -LiteralPath $Python) {
     & $Python -m local_model_router setup --stop-runtime | Out-Null
 }
+$Autostart = Join-Path $Target "scripts\imperium_autostart.ps1"
+if (Test-Path -LiteralPath $Autostart) {
+    # The application is going away: turn its autostart task off, not just pause it.
+    try { & $Autostart -Action disable -RouterRoot $Target } catch { Write-Warning "Imperium autostart was left as is: $_" }
+}
 $Stop = Join-Path $Target "STOP.bat"
 if (Test-Path -LiteralPath $Stop) {
     & $Stop
