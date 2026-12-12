@@ -6,6 +6,11 @@ All notable changes to this project are documented here.
 
 ### Added
 
+- A live **Now** page in the dashboard and `GET /fleet/live` show running
+  Pi and launch jobs, llama-server slots and reservations, and where Hermes
+  and the Pi workers are pinned. Missing sources show as unavailable, not as
+  zero. Jobs are read from the delegated worker's own folder. Package
+  version `0.24.0`.
 - Fanout workers keep a 120-second lease (owner pid, heartbeat, attempt) that
   the dispatcher refreshes. A dead owner or an expired heartbeat releases the
   reservation. Pi fanout and Pi launch use `pi --mode rpc`, so `stop` can

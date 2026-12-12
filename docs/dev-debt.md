@@ -77,6 +77,29 @@ The rule that makes every agent read and pay this ledger lives in the root
   5. Run `START.bat` twice while Imperium runs. Pass: only one router process
      and one task instance.
 
+### D4. The Now page against the live fleet
+
+- **Owed by:** PR #68, merged 2026-12-12 by Adam's decision.
+- **Why open:** `GET /fleet/live` and the Now page were checked only with
+  fixture files, fake slots, and the Chromium gate's fixture payload. The
+  session had no running Imperium, llama-server, or Hermes.
+- **Needs:** the Windows PC with Imperium, Hermes, and Pi running, and the
+  dashboard at `http://127.0.0.1:9000/ui#/now`.
+- **Check:**
+  1. With no job running, open the Now page. Pass: Tasks shows no tasks, not
+     "job folder missing". If it says missing, the router and the delegated
+     worker see different job folders (for example, Hermes in WSL); record
+     both paths.
+  2. While D1's fanout runs, watch the page. Pass: both pages are listed with
+     attempt, elapsed time, and a heartbeat age under two minutes, and they
+     leave the page when they end.
+  3. Pass: the Hermes card shows the real pin and placement (GPU on
+     `slot_chat`, or `utility_cpu` while a trigger hold is active). Each
+     llama-server shows its real `-np` slot count, and the pool, `B(N)`, and
+     `N_eff` match `GET /fleet/capacity`.
+  4. Stop llama-server. Pass: that server shows as unreachable, not with zero
+     slots.
+
 ## Paid
 
 None yet.
