@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 LEASE_TTL_S = 120
+REPO = None  # worker_dispatch sets this to the router checkout it resolved
 _RULE = None
 _LOCK = threading.Lock()
 
@@ -26,25 +27,62 @@ def wall() -> float:
     return time.time()
 
 
+def _router_on_path() -> str:
+    """Put the router checkout on ``sys.path`` and return it.
+
+    The skill can run from a copy outside the repo, so the checkout comes from
+    ``REPO`` or ``IMPERIUM_REPO`` before the repo this file sits in.
+    """
+    here = Path(__file__).resolve().parents
+    inside = str(here[4]) if len(here) > 4 else None
+    for root in (REPO, os.environ.get("IMPERIUM_REPO"), inside):
+        if root and (Path(root) / "local_model_router" / "__init__.py").is_file():
+            if root not in sys.path:
+                sys.path.insert(0, root)
+            return root
+    return REPO or os.environ.get("IMPERIUM_REPO") or "an unknown path"
+
+
 def _is_stale(last_heartbeat, now_s, ttl_s, *, pid=None, alive=None) -> bool:
     global _RULE
     if _RULE is None:
-        repo = Path(__file__).resolve().parents[4]
-        root = str(repo)
-        if root not in sys.path:
-            sys.path.insert(0, root)
+        _router_on_path()
         from local_model_router.helpers.stale_heartbeat import is_stale
 
         _RULE = is_stale
     return _RULE(last_heartbeat, now_s, ttl_s, pid=pid, alive=alive)
 
 
+def lease_stale(lease, now_s, alive) -> bool:
+    """The stale rule applied to one lease file."""
+    heartbeat = lease.get("heartbeat_at")
+    return _is_stale(
+        0 if heartbeat is None else heartbeat,
+        now_s,
+        lease.get("ttl_seconds") or LEASE_TTL_S,
+        pid=lease.get("owner_pid"),
+        alive=alive,
+    )
+
+
 def read_json(path: Path):
-    try:
-        payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return payload if isinstance(payload, dict) else None
+    """Read a small JSON record.
+
+    Writers truncate before they write, and another process may be reading in
+    that moment, so an empty or cut-off read is retried before it counts as
+    unreadable.
+    """
+    for attempt in range(3):
+        try:
+            payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            if attempt == 2:
+                return None
+            time.sleep(0.02)
+            continue
+        return payload if isinstance(payload, dict) else None
 
 
 def write_lease(
@@ -90,8 +128,13 @@ def lease_beater(path, interval=30):
     return beat
 
 
-def emit_terminal(directory, status, *, attempt=1, extra=None) -> bool:
-    """Write the one terminal record. A second call loses the race and changes nothing."""
+def emit_terminal(directory, status, *, attempt=1, extra=None, record=True) -> bool:
+    """Write the one terminal record. A second call loses the race and changes nothing.
+
+    With ``record=False`` the winner only claims the job. It writes
+    ``result.json`` itself after maakav and Pen and Paper have the outcome, so
+    ``status`` never reports an ending they have not received.
+    """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -113,6 +156,8 @@ def emit_terminal(directory, status, *, attempt=1, extra=None) -> bool:
         return False
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(json.dumps(payload, ensure_ascii=False))
+    if not record:
+        return True
     result = {
         "status": status,
         "exit_code": payload.get("exit_code"),
@@ -142,12 +187,8 @@ def existing_result(directory, fallback):
 def job_state(manifest, result, lease, now_s, alive) -> str:
     """Honest state. A missing result plus a dead or quiet owner is not ``running``."""
     if isinstance(lease, dict) and not lease.get("released") and not result:
-        pid = lease.get("owner_pid")
-        ttl = lease.get("ttl_seconds") or LEASE_TTL_S
-        heartbeat = lease.get("heartbeat_at")
-        if _is_stale(
-            0 if heartbeat is None else heartbeat, now_s, ttl, pid=pid, alive=alive
-        ):
+        if lease_stale(lease, now_s, alive):
+            pid = lease.get("owner_pid")
             if pid is not None and not alive(pid):
                 return "dead"
             return "stale"
@@ -180,13 +221,9 @@ def recover_stale_leases(root, *, now_s, release, alive) -> list:
         lease = read_json(path)
         if lease is None or lease.get("released"):
             continue
-        pid = lease.get("owner_pid")
-        ttl = lease.get("ttl_seconds") or LEASE_TTL_S
-        heartbeat = lease.get("heartbeat_at")
-        if not _is_stale(
-            0 if heartbeat is None else heartbeat, now_s, ttl, pid=pid, alive=alive
-        ):
+        if not lease_stale(lease, now_s, alive):
             continue
+        pid = lease.get("owner_pid")
         group, member = lease.get("group"), lease.get("member")
         gone = pid is not None and not alive(pid)
         if group and member and release is not None:
@@ -285,17 +322,20 @@ def assess_capacity(snapshot, count):
             True,
             f"Fanout asked for {count} workers and the server has only {total} slots.",
         )
+    repo = _router_on_path()
     try:
-        repo = str(Path(__file__).resolve().parents[4])
-        if repo not in sys.path:
-            sys.path.insert(0, repo)
         from local_model_router.service.capacity import (
             CapacityRequest,
             CapacityView,
             can_admit_parallel,
         )
     except Exception:
-        return False, True, no_pool
+        return (
+            False,
+            True,
+            f"Fanout could not load the router's capacity rule from {repo}. "
+            "Set IMPERIUM_REPO to the router checkout.",
+        )
     used = kv.get("used_tokens") or 0
     if isinstance(used, bool) or not isinstance(used, int):
         used = 0

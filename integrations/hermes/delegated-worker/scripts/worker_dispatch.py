@@ -71,6 +71,7 @@ def _imperium_default():
 
 
 IMPERIUM_DEFAULT = os.environ.get("IMPERIUM_REPO") or _imperium_default()
+fanout_lease.REPO = IMPERIUM_DEFAULT  # the stale and capacity rules load from here
 PNP_URL = "http://127.0.0.1:8775/"
 TIMEOUT_S = 7200
 PERSONAL_MARKERS = [
@@ -301,6 +302,9 @@ def run_job(mpath):
             )
         except OSError:
             rc, out = 127, "worker did not start"
+        # The worker is gone: the job is not stale while it is recorded, and a
+        # stop must not kill whatever process reuses that pid.
+        touch_lease(lease_path, released=True, worker_pid=None)
     else:
         try:
             p = subprocess.run(
@@ -323,7 +327,7 @@ def run_job(mpath):
     blocked = next(
         (ln.strip() for ln in lines if ln.lstrip().startswith("BLOCKED:")), None
     )
-    if rc == -15:
+    if rc == -15 or (jd / "stop.request").is_file():  # however the stopped child died
         status = "cancelled"
     elif blocked:
         status = "blocked"
@@ -339,20 +343,28 @@ def run_job(mpath):
         else (redact(" | ".join(lines[-15:]))[:500] if status == "failed" else "")
     )
     attempt = int(m.get("attempt") or 1)
+    if not emit_terminal(jd, status, attempt=attempt, record=False):
+        return _existing_result(jd, {"job_id": m["job_id"], "status": status})
+    return finish_job(jd, m, rc, status, tail, summary, blockers)
+
+
+def finish_job(jd, m, rc, status, tail, summary, blockers):
+    """Record a launch job's ending. Only the winner of ``terminal.json`` calls this.
+
+    ``result.json`` is written last, so ``status`` says the job ended only after
+    Pen and Paper and maakav have the outcome.
+    """
     result = {
         "job_id": m["job_id"],
         "exit_code": rc,
         "status": status,
         "tail": tail,
         "finished_at": now(),
-        "attempt": attempt,
+        "attempt": int(m.get("attempt") or 1),
         "maakav_ok": False,
         "pnp_ok": False,
         "notify_ok": None,
     }
-    if not emit_terminal(jd, status, attempt=attempt, extra=result):
-        return _existing_result(jd, result)
-
     try:
         rec = scribe_sink.record_worker_outcome(
             m["pnp_session"],
@@ -362,7 +374,7 @@ def run_job(mpath):
             summary,
             [f"job {m['job_id']}"],
             blockers=blockers,
-            use_scribe_model=m["use_scribe_model"],
+            use_scribe_model=m.get("use_scribe_model", False),
         )
         result["pnp_ok"] = bool(rec["ok"])
     except Exception:  # pnp trouble must not hide the worker result
@@ -382,7 +394,7 @@ def run_job(mpath):
             "--status",
             "blocked",
             "--reason",
-            redact(blocked)[:300],
+            blockers,
         ]
     elif status == "cancelled":
         extra = ["--agent-status", "cancelled"]
@@ -590,6 +602,7 @@ def cmd_launch(a):
             stderr=subprocess.DEVNULL,
             close_fds=True,
             creationflags=flags,
+            start_new_session=os.name != "nt",  # stop kills the runner's process group
         )
         try:
             body = json.loads(mpath.read_text(encoding="utf-8"))
@@ -604,7 +617,7 @@ def cmd_launch(a):
     result = run_job(mpath)
     emit(
         {
-            "ok": bool(result["maakav_ok"] and result["pnp_ok"]),
+            "ok": bool(result.get("maakav_ok") and result.get("pnp_ok")),
             "launched": True,
             **receipt,
             **result,
@@ -686,12 +699,12 @@ def cmd_run_job(a):
             "pnp_ok": False,
             "notify_ok": None,
         }
-        if emit_terminal(jd, "failed", attempt=1, extra=result):
+        emit_terminal(jd, "failed", attempt=1, extra=result)
+        if not (jd / "result.json").is_file():  # it crashed after claiming the job
             (jd / "result.json").write_text(
                 json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
             )
-        else:
-            result = _existing_result(jd, result)
+        result = _existing_result(jd, result)
     emit(result)
 
 
@@ -936,6 +949,39 @@ def _recover_around(root, release, alive):
     return found
 
 
+_RUN_FILES = (
+    "terminal.json",
+    "result.json",
+    "manifest.json",
+    "lease.json",
+    "stop.request",
+    "steer.json",
+    "follow_up.json",
+)
+
+
+def _reuse_group(root, group, members, alive):
+    """Clear the last run's files so a group name can run again once it ended."""
+    moment = _wall()
+    for member in members:
+        lease = _read_json(root / member / "lease.json")
+        if (
+            lease
+            and not lease.get("released")
+            and not fanout_lease.lease_stale(lease, moment, alive)
+        ):
+            raise FanoutError(
+                "group_busy",
+                f"Fanout group {group} is still running. Stop it or use another name.",
+            )
+    for member in members:
+        for name in _RUN_FILES:
+            try:
+                (root / member / name).unlink()
+            except FileNotFoundError:
+                pass
+
+
 def _write_member_manifest(
     directory, group, member, *, state, attempt, max_attempts, argv
 ):
@@ -1024,6 +1070,7 @@ def run_fanout(
 
     try:
         _recover_around(root, release, alive)
+        _reuse_group(root, group, members, alive)
         try:
             fanout_lease.wait_for_capacity(
                 fetch,
@@ -1055,14 +1102,27 @@ def run_fanout(
                     if stop_refresh.is_set():
                         return
                     moment = _wall()
-                    for member in members:
-                        touch_lease(
-                            root / member / "lease.json",
-                            heartbeat_at=moment,
-                            owner_pid=os.getpid(),
+                    # A stopped member gave its share back; do not reserve it again.
+                    live = [
+                        member
+                        for member in members
+                        if not (root / member / "stop.request").is_file()
+                        and not (_read_json(root / member / "lease.json") or {}).get(
+                            "released"
                         )
+                    ]
+                    for member in live:
+                        try:
+                            touch_lease(
+                                root / member / "lease.json",
+                                heartbeat_at=moment,
+                                owner_pid=os.getpid(),
+                            )
+                        except OSError:
+                            pass
                     try:
-                        reserve(group, members, ttl)
+                        if live:
+                            reserve(group, live, ttl)
                     except Exception:
                         continue
                     try:
@@ -1178,8 +1238,10 @@ def run_fanout(
                     code, output = spawn(job["argv"], job["env"], job["cwd"])
                 except Exception:
                     code, output = 127, "worker did not start"
-                if code == -15:
-                    status = "cancelled"
+                # That worker is gone; a stop must not kill whatever reuses its pid.
+                touch_lease(job["agent_dir"] / "lease.json", worker_pid=None)
+                if code == -15 or (job["agent_dir"] / "stop.request").is_file():
+                    code, status = -15, "cancelled"
                     break
                 if code == 0:
                     status = "done"
@@ -1254,8 +1316,7 @@ def run_fanout(
                 touch_lease(root / member / "lease.json", released=True)
 
 
-def stop_member(group, member, *, jobs_root=None, release=None, kill=None):
-    """Abort one worker, kill its process tree, and drop its reservation."""
+def _member_dir(group, member, jobs_root=None):
     if not _MEMBER_NAME.fullmatch(group or "") or not _MEMBER_NAME.fullmatch(
         member or ""
     ):
@@ -1266,19 +1327,30 @@ def stop_member(group, member, *, jobs_root=None, release=None, kill=None):
         raise FanoutError(
             "worker_not_found", "No fanout worker matches that group and member."
         )
-    (directory / "stop.request").write_text("stop\n", encoding="utf-8")
+    return directory
+
+
+def stop_member(group, member, *, jobs_root=None, release=None, kill=None):
+    """Abort one worker, kill its process tree, and drop its reservation.
+
+    A member that already ended is not killed: its old pid may belong to
+    another process by now.
+    """
+    directory = _member_dir(group, member, jobs_root)
+    ended = _read_json(directory / "terminal.json")
     lease = _read_json(directory / "lease.json") or {}
-    killer = kill or pi_rpc.kill_process_tree
-    worker_pid = lease.get("worker_pid")
-    if worker_pid:
-        killer(worker_pid)
+    if ended is None:
+        (directory / "stop.request").write_text("stop\n", encoding="utf-8")
+        worker_pid = lease.get("worker_pid")
+        if worker_pid:
+            (kill or pi_rpc.kill_process_tree)(worker_pid)
     releaser = release or _default_release
     try:
         releaser(group, member)
     except Exception:
         pass
     touch_lease(directory / "lease.json", released=True)
-    wrote = emit_terminal(
+    wrote = ended is None and emit_terminal(
         directory,
         "cancelled",
         attempt=int(lease.get("attempt") or 1),
@@ -1297,13 +1369,48 @@ def stop_member(group, member, *, jobs_root=None, release=None, kill=None):
             )
         except Exception:
             pass
+    ending = _read_json(directory / "terminal.json") or {}
     return {
         "ok": True,
-        "status": "cancelled",
+        "status": "cancelled" if wrote else ending.get("status", "cancelled"),
         "group": group,
         "member": member,
         "released": True,
         "terminal": wrote,
+    }
+
+
+def stop_job(job_id):
+    """Stop a launch job. Whoever claims ``terminal.json`` records the ending."""
+    jobs, _census = read_jobs()
+    match = next((item for item in jobs if item.get("job_id") == job_id), None)
+    if match is None or not match.get("job_dir"):
+        raise FanoutError("worker_not_found", "No job matches that id.")
+    directory = Path(match["job_dir"])
+    if match.get("group") and match.get("member"):  # a fanout page
+        return stop_member(match["group"], match["member"], jobs_root=directory.parent)
+    receipt = {"ok": True, "job_id": job_id, "terminal": False}
+    ended = _read_json(directory / "terminal.json")
+    if ended is not None:  # already over: its old pids may belong to others now
+        return {**receipt, "status": ended.get("status")}
+    (directory / "stop.request").write_text("stop\n", encoding="utf-8")
+    lease = _read_json(directory / "lease.json") or {}
+    pid = lease.get("worker_pid") or match.get("runner_pid")
+    if pid:
+        pi_rpc.kill_process_tree(pid)
+    attempt = int(lease.get("attempt") or 1)
+    if not emit_terminal(directory, "cancelled", attempt=attempt, record=False):
+        ending = _read_json(directory / "terminal.json") or {}
+        return {**receipt, "status": ending.get("status")}
+    manifest = _read_json(directory / "manifest.json") or {}
+    stopped = "cancelled"
+    result = finish_job(directory, manifest, -15, stopped, stopped, stopped, stopped)
+    return {
+        **receipt,
+        "status": stopped,
+        "terminal": True,
+        "maakav_ok": result["maakav_ok"],
+        "pnp_ok": result["pnp_ok"],
     }
 
 
@@ -1312,12 +1419,7 @@ def queue_control(group, member, kind, message, *, jobs_root=None):
         raise FanoutError("invalid_control", "Control must be steer or follow_up.")
     if not isinstance(message, str) or not message.strip():
         raise FanoutError("message_required", "A steer or follow-up needs a message.")
-    root = Path(jobs_root) if jobs_root else jobs_dir() / "fanout" / group
-    directory = root / member
-    if not directory.is_dir():
-        raise FanoutError(
-            "worker_not_found", "No fanout worker matches that group and member."
-        )
+    directory = _member_dir(group, member, jobs_root)
     name = "steer.json" if kind == "steer" else "follow_up.json"
     (directory / name).write_text(
         json.dumps({"message": message}) + "\n", encoding="utf-8"
@@ -1346,27 +1448,7 @@ def cmd_fanout(a):
 def cmd_stop(a):
     try:
         if a.job_id:
-            jobs, _census = read_jobs()
-            match = next(
-                (item for item in jobs if item.get("job_id") == a.job_id), None
-            )
-            if match is None or not match.get("job_dir"):
-                raise FanoutError("worker_not_found", "No job matches that id.")
-            directory = Path(match["job_dir"])
-            (directory / "stop.request").write_text("stop\n", encoding="utf-8")
-            lease = _read_json(directory / "lease.json") or {}
-            pid = lease.get("worker_pid") or match.get("runner_pid")
-            if pid:
-                pi_rpc.kill_process_tree(pid)
-            wrote = emit_terminal(
-                directory, "cancelled", attempt=int(lease.get("attempt") or 1)
-            )
-            result = {
-                "ok": True,
-                "status": "cancelled",
-                "job_id": a.job_id,
-                "terminal": wrote,
-            }
+            result = stop_job(a.job_id)
         else:
             result = stop_member(a.group, a.member)
     except FanoutError as exc:

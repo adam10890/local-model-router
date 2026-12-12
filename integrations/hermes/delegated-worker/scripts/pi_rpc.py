@@ -7,6 +7,9 @@ Protocol, verified from Pi's own docs (not copied from Spynel):
 - ``prompt`` acceptance is not completion. Wait for ``agent_settled``.
   ``agent_end`` can still be followed by a retry, a steer, or a follow-up.
 - ``steer`` and ``follow_up`` queue text. ``abort`` interrupts the turn.
+- The answer arrives as ``message_update`` records whose
+  ``assistantMessageEvent.type`` is ``text_delta``. The last run of text is
+  what ``pi -p`` used to print, so it is the worker's output.
 - Closing stdin asks Pi to shut down. A process-tree kill is the backstop,
   including ``taskkill /T /F`` on Windows, because ``pi.cmd`` is not the
   grandchild that holds the turn.
@@ -114,6 +117,9 @@ class PiSession:
         self._pending: dict[str, dict] = {}
         self._lock = threading.Lock()
         self._seq = 0
+        self._text: list[str] = []
+        self._in_text = False
+        self._stderr_bytes = b""
         self.settled = threading.Event()
         self._reader = threading.Thread(target=self._read_stdout, daemon=True)
         self._reader.start()
@@ -160,6 +166,14 @@ class PiSession:
     def abort(self, timeout: float = 30):
         return self.command("abort", timeout=timeout)
 
+    def answer(self) -> str:
+        """The last run of text Pi streamed."""
+        return "".join(self._text)
+
+    def stderr_text(self, wait: float = 2.0) -> str:
+        self._stderr.join(wait)
+        return self._stderr_bytes.decode("utf-8", errors="replace")[-4000:]
+
     def close(self) -> None:
         stdin = self.proc.stdin
         if stdin is not None:
@@ -182,8 +196,11 @@ class PiSession:
         stdin = self.proc.stdin
         if stdin is None:
             raise PiRpcError("rpc_closed")
-        stdin.write(data)
-        stdin.flush()
+        try:
+            stdin.write(data)
+            stdin.flush()
+        except OSError:  # Pi already exited, often because stop killed it
+            raise PiRpcError("rpc_closed") from None
 
     def _read_stdout(self) -> None:
         stream = self.proc.stdout
@@ -210,7 +227,8 @@ class PiSession:
                 self._on_record(record)
 
     def _on_record(self, record: dict) -> None:
-        if record.get("type") == "response":
+        kind = record.get("type")
+        if kind == "response":
             ident = record.get("id")
             with self._lock:
                 box = self._pending.pop(ident, None) if ident else None
@@ -218,7 +236,17 @@ class PiSession:
                 box["record"] = record
                 box["event"].set()
             return
-        if record.get("type") == "agent_settled":
+        event = (
+            record.get("assistantMessageEvent") if kind == "message_update" else None
+        )
+        if isinstance(event, dict) and event.get("type") == "text_delta":
+            if not self._in_text:  # a new run of text replaces the previous one
+                self._text = []
+                self._in_text = True
+            self._text.append(str(event.get("delta") or ""))
+            return
+        self._in_text = False
+        if kind == "agent_settled":
             self.settled.set()
 
     def _drain_stderr(self) -> None:
@@ -226,7 +254,7 @@ class PiSession:
         if stream is None:
             return
         try:
-            stream.read()
+            self._stderr_bytes = stream.read()
         except OSError:
             return
 
@@ -263,7 +291,8 @@ def run_prompt(
 ):
     """Send one prompt and wait until Pi settles, a stop file appears, or time runs out.
 
-    Returns ``(exit_code, output)``. ``-15`` means the turn was cancelled.
+    Returns ``(exit_code, output)``. The output is Pi's answer; a failure adds
+    Pi's stderr and the reason. ``-15`` means the turn was cancelled.
     """
     import time
     from pathlib import Path
@@ -282,12 +311,22 @@ def run_prompt(
         kill(session.proc.pid)
         return -15, "cancelled"
 
+    def _output(reason=""):
+        parts = [session.answer()]
+        if reason:
+            parts += [session.stderr_text(), reason]
+        return "\n".join(part.strip("\n") for part in parts if part.strip())
+
+    def _exited():
+        code = session.proc.returncode
+        return (code if code is not None else 1), _output("worker exited")
+
     try:
         session.settled.clear()
         try:
             pending = session.start("prompt", {"message": message})
         except PiRpcError:
-            return 1, "worker did not accept the prompt"
+            return 1, _output("worker did not accept the prompt")
         deadline = time.monotonic() + timeout
         accepted = None
         while time.monotonic() < deadline and accepted is None:
@@ -299,18 +338,13 @@ def run_prompt(
                 try:
                     accepted = session.finish(pending)
                 except PiRpcError:
-                    return 1, "worker did not accept the prompt"
+                    return 1, _output("worker did not accept the prompt")
                 break
             if session.proc.poll() is not None:
-                return (
-                    session.proc.returncode
-                    if session.proc.returncode is not None
-                    else 1,
-                    "worker exited",
-                )
+                return _exited()
         if accepted is None:
             kill(session.proc.pid)
-            return -1, "TIMEOUT"
+            return -1, _output("TIMEOUT")
         disposition = (accepted.get("data") or {}).get("disposition")
         if disposition == "handled":
             session.close()
@@ -320,12 +354,7 @@ def run_prompt(
             if beat is not None:
                 beat()
             if control is not None and (control / "stop.request").is_file():
-                try:
-                    session.abort(timeout=5)
-                except PiRpcError:
-                    pass
-                kill(session.proc.pid)
-                return -15, "cancelled"
+                return _cancelled()
             if control is not None:
                 steer = _take_message(control / "steer.json")
                 if steer:
@@ -347,17 +376,12 @@ def run_prompt(
                     kill(session.proc.pid)
                     rc = 0
                 if rc not in (0, None):
-                    return rc, "settled"
-                return 0, "settled"
+                    return rc, _output("worker exited")
+                return 0, _output()
             if session.proc.poll() is not None:
-                return (
-                    session.proc.returncode
-                    if session.proc.returncode is not None
-                    else 1,
-                    "worker exited",
-                )
+                return _exited()
             pause(0.01)
         kill(session.proc.pid)
-        return -1, "TIMEOUT"
+        return -1, _output("TIMEOUT")
     finally:
         session.close()

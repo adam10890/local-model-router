@@ -39,6 +39,8 @@ def _hermetic_state_paths(monkeypatch, tmp_path):
     monkeypatch.setenv("A0_LMM_ROUTER_STATS_PATH", str(tmp_path / "failover_stats.json"))
     monkeypatch.setenv("IMPERIUM_USAGE_LEDGER_PATH", str(tmp_path / "usage_ledger.jsonl"))
     monkeypatch.setenv("A0_USAGE_LEDGER_PATH", str(tmp_path / "usage_ledger.jsonl"))
+    # The delegated worker scans its jobs folder for stale leases.
+    monkeypatch.setenv("WORKER_JOBS_DIR", str(tmp_path / "worker-jobs"))
     monkeypatch.setattr(stats_tracker, "_stats", None)
     monkeypatch.setattr(stats_tracker, "_stats_path", None)
     monkeypatch.setattr(usage_ledger, "LEDGER_PATH", tmp_path / "usage_ledger.jsonl")

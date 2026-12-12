@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -191,21 +192,23 @@ def test_stop_aborts_kills_the_tree_and_releases(tmp_path, monkeypatch):
     lease = tmp_path / "jobs" / "a" / "lease.json"
     deadline = time.monotonic() + 10
     pid = None
-    while time.monotonic() < deadline:
-        if lease.is_file():
-            pid = json.loads(lease.read_text(encoding="utf-8")).get("worker_pid")
-            if pid:
-                break
-        time.sleep(0.05)
-    assert pid
-    result = worker_dispatch.stop_member(
-        "job",
-        "a",
-        jobs_root=tmp_path / "jobs",
-        release=lambda g, m: released.append((g, m)),
-        kill=kill,
-    )
-    thread.join(timeout=10)
+    try:
+        while time.monotonic() < deadline and not pid:
+            pid = (fanout_lease.read_json(lease) or {}).get("worker_pid")
+            time.sleep(0.05)
+        assert pid
+        result = worker_dispatch.stop_member(
+            "job",
+            "a",
+            jobs_root=tmp_path / "jobs",
+            release=lambda g, m: released.append((g, m)),
+            kill=kill,
+        )
+    finally:
+        # A failed check must not leave the held worker keeping pytest alive.
+        with contextlib.suppress(OSError):
+            (tmp_path / "jobs" / "a" / "stop.request").write_text("stop\n")
+        thread.join(timeout=10)
     assert not thread.is_alive()
     assert result["status"] == "cancelled"
     assert killed == [pid]
@@ -446,3 +449,115 @@ def test_unreadable_manifest_is_a_lower_bound_and_dead_is_not_running(
     assert census["job_count"] == 1
     assert jobs[0]["state"] == "dead"
     assert "result.json" not in os.listdir(dead)
+
+
+def _fanout(root, spawn, **extra):
+    return worker_dispatch.run_fanout(
+        "job",
+        extra.pop("pages", ["a"]),
+        jobs_root=root,
+        refresh_s=extra.pop("refresh_s", 0),
+        reserve=extra.pop("reserve", lambda *_a: {"context_budget": 1000, "n_eff": 1}),
+        release=lambda *_a: None,
+        spawn=spawn,
+        capacity=_admit(),
+        **extra,
+    )
+
+
+def test_pi_answer_is_the_output(tmp_path, monkeypatch):
+    monkeypatch.setenv(
+        "FAKE_PI_SAY", "Ran the tests.\nBLOCKED: needs the DB password\n"
+    )
+    code, output = pi_rpc.run_prompt(
+        [sys.executable, str(FAKE_PI)], None, str(tmp_path), "go\n", timeout=10
+    )
+    assert code == 0
+    assert output.splitlines() == ["Ran the tests.", "BLOCKED: needs the DB password"]
+
+
+def test_a_group_name_runs_again_after_its_run_ended(tmp_path, monkeypatch):
+    _pnp(monkeypatch, tmp_path)
+    root = tmp_path / "jobs"
+    assert _fanout(root, lambda *_a: (0, "ok"))["ok"] is True
+    (root / "a" / "stop.request").write_text("stop\n", encoding="utf-8")  # an old stop
+    worker = _fanout(root, lambda *_a: (1, "boom"))["workers"][0]
+    assert (worker["status"], worker["terminal"], worker["pnp_ok"]) == (
+        "failed",
+        True,
+        True,
+    )
+    ending = json.loads((root / "a" / "terminal.json").read_text(encoding="utf-8"))
+    assert ending["status"] == "failed"
+
+    fanout_lease.write_lease(
+        root / "a" / "lease.json",
+        group="job",
+        member="a",
+        owner_pid=os.getpid(),
+        attempt=1,
+        now_s=time.time(),
+        ttl=120,
+    )
+    with pytest.raises(worker_dispatch.FanoutError) as busy:
+        _fanout(root, lambda *_a: (0, "ok"))
+    assert busy.value.code == "group_busy"
+
+
+def test_stop_after_the_member_ended_kills_nothing(tmp_path, monkeypatch):
+    _pnp(monkeypatch, tmp_path)
+    root = tmp_path / "jobs"
+    _fanout(root, lambda *_a: (0, "ok"))
+    # The finished worker's pid may belong to another process by now.
+    fanout_lease.touch_lease(root / "a" / "lease.json", worker_pid=424242)
+    killed = []
+    receipt = worker_dispatch.stop_member(
+        "job", "a", jobs_root=root, release=lambda *_a: None, kill=killed.append
+    )
+    assert killed == []
+    assert (receipt["status"], receipt["terminal"]) == ("done", False)
+
+
+def test_refresh_does_not_reserve_a_stopped_member_again(tmp_path, monkeypatch):
+    _pnp(monkeypatch, tmp_path)
+    root = tmp_path / "jobs"
+    calls = []
+
+    def reserve(_group, members, _ttl):
+        calls.append((time.monotonic(), list(members)))
+        return {"context_budget": 1000, "n_eff": 1}
+
+    def spawn(_argv, _env, cwd):
+        folder = Path(cwd)
+        if folder.name == "a":
+            give_up = time.monotonic() + 10  # never hold pytest open
+            while (
+                not (folder / "stop.request").is_file() and time.monotonic() < give_up
+            ):
+                time.sleep(0.01)
+            return -15, "cancelled"
+        time.sleep(1.5)
+        return 0, "ok"
+
+    thread = threading.Thread(
+        target=lambda: _fanout(
+            root, spawn, pages=["a", "b"], refresh_s=0.05, reserve=reserve
+        )
+    )
+    thread.start()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not (root / "a" / "lease.json").is_file():
+        time.sleep(0.01)
+    worker_dispatch.stop_member(
+        "job", "a", jobs_root=root, release=lambda *_a: None, kill=lambda _pid: True
+    )
+    stopped = time.monotonic()
+    thread.join(timeout=10)
+    later = [members for moment, members in calls if moment > stopped + 0.15]
+    assert later and all("a" not in members for members in later)
+
+
+def test_steer_rejects_names_outside_the_jobs_folder(tmp_path):
+    with pytest.raises(worker_dispatch.FanoutError) as bad:
+        worker_dispatch.queue_control("..", "x", "steer", "hi", jobs_root=tmp_path)
+    assert bad.value.code == "invalid_member"

@@ -51,6 +51,20 @@ if rpc:
             + "\n"
         ).encode("utf-8"),
     )
+    # Pi's answer arrives as text deltas.
+    say = os.environ.get("FAKE_WORKER_SAY", "ok done")
+    os.write(
+        1,
+        (
+            json.dumps(
+                {
+                    "type": "message_update",
+                    "assistantMessageEvent": {"type": "text_delta", "delta": say},
+                }
+            )
+            + "\n"
+        ).encode("utf-8"),
+    )
     os.write(1, (json.dumps({"type": "agent_settled"}) + "\n").encode("utf-8"))
 else:
     print("ok done")

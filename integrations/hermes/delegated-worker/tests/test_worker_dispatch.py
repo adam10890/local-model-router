@@ -221,6 +221,39 @@ class DispatchTests(Base):
         self.assertEqual(job["state"], "done")
         self.assertEqual(self.stored()["agent_status"], "done")
 
+    def test_pi_blocked_answer_marks_the_commitment_blocked(self):
+        self.env["FAKE_WORKER_SAY"] = "BLOCKED: needs the DB password"
+        rc, out = self.launch(executor="pi", session="slug-blocked")
+        self.assertEqual(out["status"], "blocked")
+        self.assertIn("BLOCKED: needs the DB password", out["tail"])
+        self.assertEqual(self.stored()["agent_status"], "blocked")
+
+    def test_stop_job_marks_the_commitment_cancelled(self):
+        hold = [sys.executable, str(TESTS / "fake_pi_rpc.py"), "hold"]
+        self.env["WORKER_CMD_PI"] = json.dumps(hold)
+        rc, out = self.launch("--background", executor="pi", session="slug-stop")
+        job = self.jobs / out["job_id"]
+        deadline = time.monotonic() + 20
+
+        def read(path):
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return {}
+
+        while time.monotonic() < deadline and not read(job / "lease.json").get(
+            "worker_pid"
+        ):
+            time.sleep(0.1)
+        rc, stopped = self.dispatch("stop", "--job-id", out["job_id"])
+        self.assertEqual((rc, stopped["status"]), (0, "cancelled"))
+        while time.monotonic() < deadline and not (job / "result.json").is_file():
+            time.sleep(0.1)
+        self.assertEqual(read(job / "result.json").get("status"), "cancelled")
+        self.assertEqual(self.stored()["agent_status"], "cancelled")
+        _, again = self.dispatch("stop", "--job-id", out["job_id"])
+        self.assertEqual((again["status"], again["terminal"]), ("cancelled", False))
+
 
 class ScribeTests(Base):
     def serve(self, status, body):

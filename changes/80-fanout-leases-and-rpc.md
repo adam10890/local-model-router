@@ -16,6 +16,13 @@ Package version `0.23.0`.
   per job.
 - `list-jobs` counts unreadable manifests and says when the census is a lower
   bound. A dead worker with no result is `dead` or `stale`.
+- Pi's last answer is the worker output, so the summary, Pen & Paper, the
+  notification, and `BLOCKED:` detection use what Pi wrote.
+- `status` reports a launch job as ended only after maakav and Pen & Paper have
+  its outcome. `stop --job-id` records `cancelled` there too, and `stop` does
+  not kill a job or page that already ended.
+- A fanout group name can run again once its last run ended. A stopped member
+  is not reserved again by the refresh.
 
 ## Changed
 

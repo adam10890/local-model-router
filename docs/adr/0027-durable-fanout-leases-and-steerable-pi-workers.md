@@ -31,7 +31,7 @@ Rejected: keeping the 7500 second reservation so a dead dispatcher could not exp
 
 Positive: a dead dispatcher drops `N_eff` within about two minutes, and a scan can drop it sooner. A worker can be interrupted and steered. Fanout does not start when the live pool cannot hold it. Status does not call a dead worker `running`, and a census says when it is short.
 
-Negative: a dispatcher that misses its refresh loses the reservation while the worker is still up, until the next successful refresh. The 120 second wait holds the chat that launched the fanout. `stop` can kill a `pi.cmd` tree that had already exited, which is a no-op, but a wrong pid would kill the wrong tree; the pid comes from the lease written for that member. Two dispatchers refreshing one group can extend a reservation the operator meant to drop.
+Negative: a dispatcher that misses its refresh loses the reservation while the worker is still up, until the next successful refresh. The 120 second wait holds the chat that launched the fanout. A wrong pid would kill the wrong tree. The pid comes from the lease written for that member, it is cleared when that worker exits, and `stop` kills nothing once the job has a terminal record. A pid left in the lease by a dispatcher that died before clearing it can still point at another process. Two dispatchers refreshing one group can extend a reservation the operator meant to drop.
 
 Neutral / follow-up: confirm with `tests/test_fanout_leases.py`, `tests/test_dynamic_context.py`, `tests/test_swarm_gate.py`, and `python tools/adr.py lint`. ADR-0025 and ADR-0026 stay Proposed: an agent does not set an ADR to Accepted. Review trigger: a second executor writing fanout leases, or a Pi release that removes `agent_settled`.
 
@@ -40,3 +40,4 @@ Neutral / follow-up: confirm with `tests/test_fanout_leases.py`, `tests/test_dyn
 | Version | Date | Author | Change |
 |---|---|---|---|
 | 0.1 | 2026-12-12 | agent | Initial proposal |
+| 0.2 | 2026-12-12 | agent | Review fixes: pid cleared on exit, `stop` skips ended jobs |
