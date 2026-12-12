@@ -201,6 +201,11 @@ state, backups, and managed configuration live under
 rollback. Run `Rollback-Imperium.bat` from an extracted release or installed
 folder to atomically swap the active and previous application versions.
 
+To start Imperium in the background after you sign in to Windows, install
+`scripts\imperium_autostart.ps1` once. `STOP.bat` stops Imperium until the next
+sign-in or `START.bat`; `-Action off` turns autostart off. See
+[the provider runbook](docs/PROVIDER.md#background-startup-on-windows).
+
 Useful recovery commands:
 
 ```powershell

@@ -167,6 +167,52 @@ does not kill a process based on port ownership alone. The CLI waits up to 180
 seconds for the drain request; on timeout it reports `router_drain_timeout`
 and leaves the verified router process running.
 
+### Background startup on Windows
+
+`scripts\imperium_autostart.ps1` registers the Task Scheduler task
+`Imperium_Router`. Install it once from the stable Imperium folder, after
+`SETUP.bat` and one successful manual start:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\imperium_autostart.ps1 -Action install
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\imperium_autostart.ps1 -Action status
+```
+
+Installation copies the launcher to
+`%LOCALAPPDATA%\Imperium\autostart\imperium_autostart.ps1` and points the task
+at that copy and at this folder. `START.bat` and `-Action on` refresh that copy.
+The default `logon` mode needs no administrator access and starts when this
+Windows user signs in, including the first sign-in after a reboot. `-Mode boot`
+starts before sign-in; it needs an elevated install and uses the same user with
+an S4U token. Verify boot mode on the real machine before relying on it.
+
+The task supervises one foreground router, restarts it after an unexpected
+exit, and has no execution time limit. It loads the root `.env`, then
+`%LOCALAPPDATA%\Imperium\.env`, and picks the same config, Python runtime,
+bind, agent URL, and fleet-control default as `START.bat`. It never opens a
+window and never runs setup.
+
+There are two ways for Imperium not to run:
+
+- **Stopped** (`STOP.bat`, and `SETUP.bat` and rollback, which call it):
+  `STOP.bat` writes `%LOCALAPPDATA%\Imperium\autostart\paused` before the
+  verified drain, so the supervisor does not restart the router. Autostart
+  stays on: the next sign-in or boot, or `START.bat`, clears the marker and
+  starts Imperium again.
+- **Off** (`-Action off`): disables the task, then runs `STOP.bat`. It stays
+  off across reboots until `START.bat` or `-Action on`. Uninstall turns off
+  the task of the folder it removes.
+
+`START.bat` with autostart installed for its folder turns it on and lets the
+supervisor run the router in the background. When the router is already
+running, it only turns autostart back on. Without an installed task for that
+folder, `START.bat` runs the router in its own window as before.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\imperium_autostart.ps1 -Action off
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\imperium_autostart.ps1 -Action on
+```
+
 ## WSL Or Linux Server
 
 From the repository root:

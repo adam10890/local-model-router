@@ -55,6 +55,8 @@ powershell -NoProfile -Command "try{$health=Invoke-RestMethod '%BASE_URL%/health
 if not errorlevel 1 (
     echo Imperium is already running at %BASE_URL%.
     echo Run STOP.bat before START.bat to load updated code or configuration.
+    rem A manual start must not leave autostart off; the running router is kept.
+    if exist "scripts\imperium_autostart.ps1" powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "scripts\imperium_autostart.ps1" -Action on -RouterRoot "%CD%" >nul 2>nul
     if not "%IMPERIUM_NO_BROWSER%"=="1" start "" "%BASE_URL%/ui"
     exit /b 0
 )
@@ -68,6 +70,21 @@ if not exist "%A0_LMM_ROUTER_CONFIG%" (
 
 if not exist "%IMPERIUM_CONFIG_DIR%hermes_gpu_profiles.yaml" if exist "%IMPERIUM_HOME%\state\installation-manifest.json" (
     "%PYTHON%" -m local_model_router setup --start-runtime >nul 2>nul
+)
+
+rem With autostart installed for this folder, START turns it back on and lets
+rem its supervisor run the router. Exit 3 means no autostart task for this folder.
+if exist "scripts\imperium_autostart.ps1" (
+    powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "scripts\imperium_autostart.ps1" -Action on -RouterRoot "%CD%"
+    if not errorlevel 3 (
+        if errorlevel 1 (
+            echo Imperium autostart could not start the router. See the message above.
+            exit /b 1
+        )
+        if not "%IMPERIUM_NO_BROWSER%"=="1" start "" "%BASE_URL%/ui"
+        echo Imperium is running in the background at %BASE_URL%/ui. STOP.bat stops it.
+        exit /b 0
+    )
 )
 
 if not "%IMPERIUM_NO_BROWSER%"=="1" (
