@@ -101,7 +101,9 @@ class ReservationBook:
 
     Scale-up applies immediately. Scale-down keeps the previous ``N_eff``
     for ``T_cool`` so the split does not thrash. Dropping to zero reservations
-    returns solo ``N_eff = 1`` immediately.
+    returns solo ``N_eff = 1`` immediately. Hermes is not a member of this
+    count. ``CapacityMonitor.gpu_n_eff`` adds one seat only when a fanout
+    hold left Hermes on the GPU.
     """
 
     def __init__(
@@ -376,6 +378,7 @@ class SlotObservation:
     supports_tools: bool = False
     supports_json: bool = False
     error: Optional[str] = None
+    parallel: Optional[list] = None
 
 
 def _integral(value: Any, *, minimum: int) -> Optional[int]:
@@ -440,15 +443,21 @@ def _row_decoding(row: Mapping[str, Any]) -> bool:
     )
 
 
-def parse_slot_census(payload: Any) -> Optional[dict[str, int]]:
-    """Count active and decoding slots. Prompt text is ignored."""
+def _census_rows(payload: Any) -> Optional[list[Any]]:
     if isinstance(payload, dict):
         rows = payload.get("slots")
         if not isinstance(rows, list):
             return None
-    elif isinstance(payload, list):
-        rows = payload
-    else:
+        return rows
+    if isinstance(payload, list):
+        return payload
+    return None
+
+
+def parse_slot_census(payload: Any) -> Optional[dict[str, int]]:
+    """Count active and decoding slots. Prompt text is ignored."""
+    rows = _census_rows(payload)
+    if rows is None:
         return None
     active = 0
     decoding = 0
@@ -460,6 +469,28 @@ def parse_slot_census(payload: Any) -> Optional[dict[str, int]]:
         if _row_decoding(row):
             decoding += 1
     return {"active": active, "decoding": decoding}
+
+
+def parse_parallel_slots(payload: Any) -> Optional[list[dict[str, Any]]]:
+    """Busy flags per llama-server slot index. Prompt text is dropped."""
+    rows = _census_rows(payload)
+    if rows is None:
+        return None
+    parsed: list[dict[str, Any]] = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        slot_index = row.get("id", index)
+        if isinstance(slot_index, bool) or not isinstance(slot_index, int):
+            slot_index = index
+        parsed.append(
+            {
+                "index": slot_index,
+                "processing": _row_active(row),
+                "decoding": _row_decoding(row),
+            }
+        )
+    return parsed
 
 
 def vram_alarms(gpus: Any) -> list[str]:
@@ -652,6 +683,10 @@ class CapacityMonitor:
         self._polls = 0
         self._stopped = False
         self.reservations = ReservationBook()
+        self.after_poll: Optional[Callable[[], Awaitable[None]]] = None
+        # The trigger controller writes these from the live Hermes pin.
+        self.fanout_shifts_hermes = False
+        self.hermes_shares_gpu = False
 
     @property
     def used_tokens(self) -> int:
@@ -730,6 +765,25 @@ class CapacityMonitor:
         self._obs[slot_id] = obs
         return obs
 
+    def gpu_n_eff(self, now: Optional[float] = None) -> int:
+        """Pi members only, unless Hermes is still on the GPU during the fanout.
+
+        A shift that landed leaves the GPU pool to the Pi workers. A shift
+        that did not land leaves Hermes on that pool, and then this count
+        includes that one seat. Zero reservations stay solo ``N_eff = 1``.
+        """
+        active, n_eff, _cooling = self.reservations.census(now)
+        if self.hermes_shares_gpu and active > 0:
+            return n_eff + 1
+        return n_eff
+
+    def slot_context_limit(self, slot_id: str) -> Optional[int]:
+        """Measured ``n_ctx`` for a slot, else the context size from its config."""
+        obs = self._obs.get(slot_id)
+        if obs is None:
+            return None
+        return obs.n_ctx or obs.context_size
+
     def fresh(self, slot_id: str) -> bool:
         obs = self._obs.get(slot_id)
         return obs is not None and obs.reachable and obs.total_slots is not None
@@ -777,7 +831,7 @@ class CapacityMonitor:
             else self.cpu_service.value,
             cpu_slot_id="utility_cpu" if cpu is None else cpu.slot_id,
             slot_id=slot_id,
-            n_eff=self.reservations.n_eff(),
+            n_eff=1 if cpu is not None and slot_id == cpu.slot_id else self.gpu_n_eff(),
         )
 
     def choose(
@@ -891,8 +945,20 @@ class CapacityMonitor:
                 "is_sleeping": obs.is_sleeping,
                 "error": obs.error,
             }
+            if obs.parallel is not None:
+                slots[slot_id]["parallel"] = [
+                    {
+                        "index": row.get("index"),
+                        "processing": row.get("processing") is True,
+                        "decoding": row.get("decoding") is True,
+                    }
+                    for row in obs.parallel
+                    if isinstance(row, dict)
+                ]
         pool = self._primary_pool()
         active, n_eff, cooling = self.reservations.census()
+        if self.hermes_shares_gpu and active > 0:
+            n_eff += 1
         margin = None if pool is None else kv_margin(pool)
         budget = None if pool is None else context_budget(pool, n_eff)
         queues = {
@@ -915,6 +981,7 @@ class CapacityMonitor:
                 "budget_tokens": budget,
                 "scale_down_cooldown_s": self.reservations.cooldown_s,
                 "cooling": cooling,
+                "fanout_shifts_hermes": self.fanout_shifts_hermes,
             },
             "reservations": self.reservations.rows(),
             "ewma": {
@@ -981,6 +1048,7 @@ class CapacityMonitor:
         self._wake_waiters()
         await self._poll_gpus(sleeping)
         self._polls += 1
+        await self._note_poll()
 
     async def _poll_slot(self, slot: Mapping[str, Any]) -> None:
         slot_id = str(slot.get("id") or "")
@@ -1014,6 +1082,7 @@ class CapacityMonitor:
             return
         parsed = parse_props(props_payload)
         census = parse_slot_census(census_payload)
+        parallel = parse_parallel_slots(census_payload)
         if parsed is None and census is None:
             obs.reachable = False
             obs.error = "malformed"
@@ -1031,10 +1100,19 @@ class CapacityMonitor:
         if census is not None:
             obs.active = census["active"]
             obs.decoding = census["decoding"]
+        obs.parallel = parallel
         self._obs[slot_id] = obs
         if obs.total_slots is not None and obs.role != "scribe":
             queue = self.slot_queues.queue_for(slot_id)
             await queue.apply_max_active(obs.total_slots)
+
+    async def _note_poll(self) -> None:
+        if self.after_poll is None:
+            return
+        try:
+            await self.after_poll()
+        except Exception:
+            return
 
     async def _poll_gpus(self, sleeping: bool) -> None:
         try:

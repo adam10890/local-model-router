@@ -1,10 +1,11 @@
 """Deterministic harness and compute trigger state machine.
 
 Coordinates GPU (`slot_chat`) and warm CPU standby (`utility_cpu`) across
-competing harnesses (Agent Zero, Imperium Studio, gaming/foreground, and
-Hermes) using explicit holds, reference-counted in-flight requests, and
-explainable transition logs. Never persists transient pins to disk and never
-logs prompt content.
+competing harnesses (Agent Zero, Imperium Studio, gaming/foreground, Pi
+fanout, and Hermes) using explicit holds, reference-counted in-flight
+requests, and explainable transition logs. An active Pi fanout reservation
+is one of those holds. Never persists transient pins to disk and never logs
+prompt content.
 """
 from __future__ import annotations
 
@@ -75,6 +76,8 @@ class HarnessTriggerController:
         self._a0_explicit_hold: bool = False
         self._studio_hold: bool = False
         self._gaming_hold: bool = False
+        self._fanout_hold: bool = False
+        self._fanout_cool_until: float = 0.0
         self._last_warning: Optional[str] = None
         self._transitions: Deque[Dict[str, Any]] = deque(maxlen=_MAX_TRANSITIONS)
 
@@ -91,6 +94,8 @@ class HarnessTriggerController:
             holds.append("agent_zero_active")
         if self._studio_hold and self.policy.studio_lease_hermes_cpu:
             holds.append("studio_lease")
+        if self._fanout_hold:
+            holds.append("pi_fanout")
         return holds
 
     def has_cpu_hold(self, ctx: "RouterContext") -> bool:
@@ -216,7 +221,14 @@ class HarnessTriggerController:
                 return self.policy.cpu_standby_slot
             # Fail-safe: if CPU standby is unavailable and GPU is not stopped for gaming/studio,
             # leave Hermes on its existing target with an explicit warning.
-            self._record(ctx, event, "cpu_standby_unavailable_kept_pin", warning=self._last_warning)
+            last = self._transitions[-1] if self._transitions else None
+            same_warning = (
+                last is not None
+                and last.get("reason_code") == "cpu_standby_unavailable_kept_pin"
+                and last.get("warning") == self._last_warning
+            )
+            if not same_warning:
+                self._record(ctx, event, "cpu_standby_unavailable_kept_pin", warning=self._last_warning)
             return before_hermes
 
         target_gpu = self._resolve_gpu_restore_target(ctx)
@@ -329,6 +341,66 @@ class HarnessTriggerController:
                     await self.sync_pins(ctx, event=ev, reason_code="gaming_mode_gpu_restore")
         return self.snapshot(ctx)
 
+    def _hermes_pin(self, ctx: "RouterContext") -> Optional[str]:
+        try:
+            return ctx.harness_profiles.resolve("hermes", "default").model
+        except Exception:
+            return None
+
+    def _publish_fanout(self, ctx: "RouterContext") -> None:
+        """Tell capacity whether Hermes left the GPU. The pin is the proof."""
+        capacity = getattr(ctx, "capacity", None)
+        if capacity is None:
+            return
+        pin = self._hermes_pin(ctx)
+        on_cpu = pin == self.policy.cpu_standby_slot
+        capacity.fanout_shifts_hermes = bool(self._fanout_hold and on_cpu)
+        capacity.hermes_shares_gpu = bool(self._fanout_hold and pin is not None and not on_cpu)
+
+    async def reconcile_fanout(self, ctx: "RouterContext", *, now: Optional[float] = None) -> None:
+        """Make an active Pi reservation group a trigger hold.
+
+        Scale-up moves Hermes to the CPU slot immediately. After the last
+        reservation drops, the hold stays for the reservation book's
+        ``T_cool`` so a quick re-reserve does not flap the pin. In-flight
+        requests keep the slot they already selected; this only changes the
+        pin the next request reads.
+        """
+        capacity = getattr(ctx, "capacity", None)
+        if not self.policy.enabled or capacity is None:
+            self._fanout_hold = False
+            self._fanout_cool_until = 0.0
+            self._publish_fanout(ctx)
+            return
+        book = capacity.reservations
+        async with self._lock:
+            moment = book._now(now)
+            active = book.active_count(moment)
+            event: Optional[str] = None
+            reason: Optional[str] = None
+            if active > 0:
+                self._fanout_cool_until = 0.0
+                if not self._fanout_hold:
+                    self._fanout_hold = True
+                    event = "pi_fanout_start"
+                    reason = "hermes_shifted_to_cpu_for_pi_fanout"
+            elif self._fanout_hold:
+                if self._fanout_cool_until <= 0.0:
+                    self._fanout_cool_until = moment + book.cooldown_s
+                elif moment >= self._fanout_cool_until:
+                    self._fanout_hold = False
+                    self._fanout_cool_until = 0.0
+                    event = "pi_fanout_end"
+                    reason = "hermes_restored_to_gpu_after_pi_fanout"
+            if event is None and self._fanout_hold:
+                pin = self._hermes_pin(ctx)
+                if pin is not None and pin != self.policy.cpu_standby_slot:
+                    event = "pi_fanout_start"
+                    reason = "hermes_shifted_to_cpu_for_pi_fanout"
+            if event is not None and reason is not None:
+                await self.sync_pins(ctx, event=event, reason_code=reason)
+            self._publish_fanout(ctx)
+
     def snapshot(self, ctx: "RouterContext") -> Dict[str, Any]:
         idle_remaining: Optional[float] = None
         if self._a0_hold and not self._a0_explicit_hold and self._last_a0_activity_mono is not None:
@@ -339,14 +411,17 @@ class HarnessTriggerController:
                     max(0.0, self.policy.agent_zero_idle_ttl_seconds - (time.monotonic() - self._last_a0_activity_mono)),
                     1,
                 )
-        try:
-            hermes_pin = ctx.harness_profiles.resolve("hermes", "default").model
-        except Exception:
-            hermes_pin = None
+        hermes_pin = self._hermes_pin(ctx)
         try:
             a0_pins = {k: v.model for k, v in ctx.harness_profiles.get("agent_zero").connections.items()}
         except Exception:
             a0_pins = {}
+        cool_remaining: Optional[float] = None
+        if self._fanout_hold and self._fanout_cool_until > 0.0:
+            capacity = getattr(ctx, "capacity", None)
+            moment = time.monotonic() if capacity is None else capacity.reservations._clock()
+            cool_remaining = round(max(0.0, self._fanout_cool_until - moment), 1)
+        shifted = bool(getattr(getattr(ctx, "capacity", None), "fanout_shifts_hermes", False))
         return {
             "ok": True,
             "enabled": self.policy.enabled,
@@ -359,6 +434,8 @@ class HarnessTriggerController:
                 "studio_lease_hermes_cpu": self.policy.studio_lease_hermes_cpu,
             },
             "active_holds": self.active_holds(ctx),
+            "fanout_shifts_hermes": shifted,
+            "fanout_cool_remaining_seconds": cool_remaining,
             "active_agent_zero_requests": self._active_a0_requests,
             "agent_zero_idle_remaining_seconds": idle_remaining,
             "hermes_pin": hermes_pin,

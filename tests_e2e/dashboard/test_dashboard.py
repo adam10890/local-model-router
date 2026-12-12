@@ -538,3 +538,166 @@ def test_setup_events_sse_eventsource_receives_resync_and_monotonic_events_in_br
     assert received["resyncs"][0]["cursor"] == 205
     assert received["ids"] == [205, 206]
     dashboard.assert_guards_clean()
+
+
+def test_live_now_renders_fixture_data_on_desktop_and_mobile(dashboard):
+    from dataclasses import dataclass
+    from pathlib import Path
+
+    @dataclass
+    class Response:
+        status: int
+        body: object
+
+    dashboard.set_ready()
+    dashboard.responses["/fleet/live"] = Response(
+        200,
+        {
+            "ok": True,
+            "fixture": True,
+            "tasks": {
+                "status": "ok",
+                "lower_bound": False,
+                "record_format": "lease",
+                "untracked_pages": 0,
+                "finished_omitted": 1,
+                "groups": [
+                    {
+                        "id": "river",
+                        "kind": "fanout",
+                        "title": "river",
+                        "members": [
+                            {
+                                "id": "river-crossing",
+                                "title": "Fix the river crossing",
+                                "page": "crossing",
+                                "status": "running",
+                                "attempt": 2,
+                                "elapsed_s": 95,
+                                "heartbeat_age_s": 4,
+                                "model": "local",
+                                "lane": "local:slot_chat",
+                            },
+                            {
+                                "id": "river-map",
+                                "title": "Draw the map",
+                                "page": "map",
+                                "status": "stale",
+                                "attempt": 1,
+                                "elapsed_s": 400,
+                                "heartbeat_age_s": 180,
+                                "model": "local",
+                                "lane": "local:slot_chat",
+                            },
+                        ],
+                    }
+                ],
+            },
+            "allocation": {
+                "status": "ok",
+                "budget": {
+                    "pool_tokens": 32768,
+                    "budget_tokens": 14336,
+                    "n_eff": 2,
+                    "active_reservations": 2,
+                    "cooling": False,
+                    "kv_used_tokens": 6144,
+                },
+                "reservations": [
+                    {"group": "river", "member": "crossing", "agent_id": "hermes"},
+                    {"group": "river", "member": "map", "agent_id": "hermes"},
+                ],
+                "servers": [
+                    {
+                        "id": "slot_chat",
+                        "role": "chat",
+                        "port": 8080,
+                        "reachable": True,
+                        "model": "Qwen3.gguf",
+                        "parallel_slots": 3,
+                        "parallel": [
+                            {"index": 0, "processing": True, "decoding": True, "occupant": "unknown"},
+                            {"index": 2, "processing": False, "decoding": False, "occupant": "idle"},
+                        ],
+                        "serves": [
+                            {
+                                "who": "hermes",
+                                "relation": "pin",
+                                "label": "Hermes",
+                                "lane": "local:slot_chat",
+                                "model": "Qwen3.gguf",
+                            },
+                            {
+                                "who": "pi",
+                                "relation": "job",
+                                "label": "Fix the river crossing",
+                                "lane": "local:slot_chat",
+                                "model": "local",
+                            },
+                        ],
+                    },
+                    {
+                        "id": "utility_cpu",
+                        "role": "utility",
+                        "port": 8089,
+                        "reachable": False,
+                        "parallel": None,
+                        "serves": [],
+                    },
+                ],
+            },
+            "models": {
+                "hermes": {
+                    "placement": "gpu",
+                    "pin": "slot_chat",
+                    "port": 8080,
+                    "model": "Qwen3.gguf",
+                    "lane": "local:slot_chat",
+                    "gpu_profile_loaded": "local",
+                },
+                "workers": [
+                    {
+                        "id": "river-crossing",
+                        "title": "Fix the river crossing",
+                        "model": "local",
+                        "lane": "local:slot_chat",
+                        "placement": "gpu",
+                    }
+                ],
+            },
+            "routing": {"hermes_placement": "cpu_utility", "fanout_shifts_hermes": True, "holds": ["pi_fanout"]},
+        },
+    )
+    dashboard.goto("#/now")
+    page = dashboard.page
+    page.get_by_text("Fix the river crossing").first.wait_for()
+    assert page.locator("[data-fixture='true']").inner_text() == "Fixture data"
+    assert "14336" in page.locator("#main").inner_text()
+    assert "32768" in page.locator("#main").inner_text()
+    assert "Caller unknown" in page.locator("#main").inner_text()
+    assert "This server did not answer." in page.locator("#main").inner_text()
+    assert "A Pi fanout moved Hermes to the CPU model" in page.locator("#main").inner_text()
+    shots = Path("output/playwright/dashboard")
+    shots.mkdir(parents=True, exist_ok=True)
+    page.screenshot(path=str(shots / "live-now-desktop.png"), full_page=True)
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.wait_for_timeout(400)
+    page.screenshot(path=str(shots / "live-now-mobile.png"))
+    page.locator("#main").screenshot(path=str(shots / "live-now-mobile-main.png"))
+    page.evaluate("document.getElementById('language-control').click()")
+    page.wait_for_timeout(400)
+    assert page.locator("html").get_attribute("dir") == "rtl"
+    assert "עכשיו" in page.locator("#main h1").inner_text()
+    assert "נתוני דמה" in page.locator("[data-fixture='true']").inner_text()
+    page.locator("#main").screenshot(path=str(shots / "live-now-mobile-he.png"))
+    page.evaluate("document.getElementById('language-control').click()")
+    assert page.locator("html").get_attribute("dir") == "ltr"
+    page.set_viewport_size({"width": 1440, "height": 1000})
+    dashboard.responses["/fleet/live"] = Response(503, {"error": "down"})
+    dashboard.expect_http_failure()
+    page.reload(wait_until="networkidle")
+    page.locator("#main .page").wait_for()
+    page.get_by_text("The live view did not answer.").wait_for()
+    assert "14336" not in page.locator("#main").inner_text()
+    page.locator('[data-route="home"]').click()
+    dashboard.assert_guards_clean()

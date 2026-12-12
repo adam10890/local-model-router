@@ -27,6 +27,8 @@ from local_model_router.helpers.tier_observation import (
 from local_model_router.helpers.workload_forecast import forecast_headroom, read_workload_signal
 from local_model_router.routing.aliases import public_aliases
 from local_model_router.routing.catalog import apply_evaluation_hints, build_slot_candidates
+from .live_jobs import read_live_jobs
+from .live_view import build_live_view
 from .agent_library import (
     AGENT_INPUT_MAX_BYTES,
     AgentRunFailed,
@@ -100,10 +102,17 @@ def _slot_queue_rows(ctx: RouterContext) -> Dict[str, Any]:
     }
 
 
+async def fleet_live(ctx: RouterContext, request: Request) -> JSONResponse:
+    """What is running now. Missing sources stay null; prompts stay out."""
+    jobs = await asyncio.to_thread(read_live_jobs)
+    return JSONResponse(build_live_view(ctx, jobs))
+
+
 async def fleet_capacity(ctx: RouterContext, request: Request) -> JSONResponse:
     """Live capacity snapshot and admission-reason counts. No prompt bodies."""
     if ctx.capacity is None:
         return JSONResponse({"ok": False, "slots": {}, "reasons": {}, "queues": {}})
+    await ctx.triggers.reconcile_fanout(ctx)
     payload = ctx.capacity.snapshot()
     payload["queues"] = {
         **payload.get("queues", {}),
@@ -145,6 +154,7 @@ async def fleet_capacity_reserve(ctx: RouterContext, request: Request) -> JSONRe
         )
     except ValueError as exc:
         return _reservation_error(str(exc), 400)
+    await ctx.triggers.reconcile_fanout(ctx)
     budget = ctx.capacity.snapshot()["context_budget"]
     return JSONResponse({
         "ok": True,
@@ -155,6 +165,7 @@ async def fleet_capacity_reserve(ctx: RouterContext, request: Request) -> JSONRe
         "n_eff": budget["n_eff"],
         "active_reservations": budget["active_reservations"],
         "cooling": budget["cooling"],
+        "fanout_shifts_hermes": budget["fanout_shifts_hermes"],
         "agent_id": agent.agent_id,
         "parallel_group": agent.parallel_group or str(group or ""),
     })
@@ -170,6 +181,7 @@ async def fleet_capacity_release(ctx: RouterContext, request: Request) -> JSONRe
         released = ctx.capacity.reservations.release(group, member)
     except ValueError as exc:
         return _reservation_error(str(exc), 400)
+    await ctx.triggers.reconcile_fanout(ctx)
     budget = ctx.capacity.snapshot()["context_budget"]
     return JSONResponse({
         "ok": True,
@@ -180,6 +192,7 @@ async def fleet_capacity_release(ctx: RouterContext, request: Request) -> JSONRe
         "n_eff": budget["n_eff"],
         "active_reservations": budget["active_reservations"],
         "cooling": budget["cooling"],
+        "fanout_shifts_hermes": budget["fanout_shifts_hermes"],
     })
 
 
@@ -1042,6 +1055,7 @@ async def fleet_mode_set(ctx: RouterContext, request: Request) -> Response:
 
 
 async def fleet_triggers_get(ctx: RouterContext, request: Request) -> JSONResponse:
+    await ctx.triggers.reconcile_fanout(ctx)
     await ctx.triggers.evaluate_idle(ctx)
     return JSONResponse(ctx.triggers.snapshot(ctx))
 
@@ -1227,6 +1241,7 @@ def build_fleet_routes(ctx: RouterContext) -> list[Route]:
         Route("/routing/preview", ctx.protected(ctx.bind(routing_preview))),
         Route("/health/slots", ctx.protected(ctx.bind(health_slots))),
         Route("/fleet/status", ctx.protected(ctx.bind(fleet_status))),
+        Route("/fleet/live", ctx.protected(ctx.bind(fleet_live))),
         Route("/fleet/capacity", ctx.protected(ctx.bind(fleet_capacity))),
         Route(
             "/fleet/capacity/reservations",

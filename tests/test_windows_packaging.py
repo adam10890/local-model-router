@@ -16,7 +16,11 @@ def test_launchers_persist_settings_and_identify_the_router():
     assert '%IMPERIUM_HOME%\\.env' in start
     assert '%IMPERIUM_HOME%\\.env' in stop
     assert 'if "%PROBE_HOST%"=="0.0.0.0" set "PROBE_HOST=127.0.0.1"' in start
-    assert "imperium_autostart.ps1" in stop and "-Action disable" in stop
+    # STOP pauses autostart for this session; it must not turn it off (PR #67).
+    assert 'echo paused>"%LOCALAPPDATA%\\Imperium\\autostart\\paused"' in stop
+    assert "-Action disable" not in stop
+    assert stop.index("autostart\\paused") < stop.index("local_model_router shutdown")
+    assert '-Action on -RouterRoot "%CD%"' in start
     assert "$health.service -eq 'lmm-router-observer'" in start
     assert '"%PYTHON%" -m local_model_router shutdown' in stop
     assert "Get-NetTCPConnection" not in stop
@@ -118,6 +122,8 @@ def test_application_uninstall_is_path_scoped_and_preserves_settings():
     assert 'Programs "Imperium"' in uninstall
     assert 'Programs "Imperium.previous"' in uninstall
     assert 'Join-Path $Target "STOP.bat"' in uninstall
+    assert "& $Autostart -Action disable -RouterRoot $Target" in uninstall
+    assert uninstall.index("-Action disable") < uninstall.index('Join-Path $Target "STOP.bat"')
     assert "setup --stop-runtime" in uninstall
     assert "param([switch]$NoShortcut)" in uninstall
     assert "if (-not $NoShortcut)" in uninstall
@@ -389,3 +395,43 @@ def test_shipped_installer_recovers_failed_promotion_and_preserves_backup_and_ra
             except FileNotFoundError:
                 raw_reg_after = None
         assert raw_reg_after == raw_reg_before
+
+
+def test_autostart_launcher_is_tracked_and_separates_stop_from_off():
+    launcher = (ROOT / "scripts" / "imperium_autostart.ps1").read_text(encoding="utf-8")
+    build = (ROOT / "scripts" / "build_windows_bundle.ps1").read_text(encoding="utf-8")
+    run = launcher.split("if ($Action -eq 'run') {")[1].split("\nif ($Action")[0]
+    on = launcher.split("if ($Action -eq 'on') {")[1].split("\nif ($Action")[0]
+    off = launcher.split("if ($Action -eq 'off') {")[1].split("\nif ($Action")[0]
+
+    assert "$PauseFile = Join-Path $InstallDir 'paused'" in launcher
+    # A new sign-in or boot ends a STOP.bat pause; the loop stops while it is set.
+    assert run.index("Remove-Item -LiteralPath $PauseFile") < run.index("Get-RunSettings")
+    assert "while (Test-RunAllowed)" in run
+    assert "-not (Test-Path -LiteralPath $PauseFile)" in launcher
+    # START.bat (-Action on) clears the pause, refreshes the deployed copy, and
+    # exits 3 when this folder has no task, so START runs the router itself.
+    assert "exit 3" in on and "Sync-DeployedScript" in on
+    assert on.index("Remove-Item -LiteralPath $PauseFile") < on.index("Enable-ScheduledTask")
+    # Off is the only persistent state, and it disables before stopping.
+    assert off.index("Disable-ScheduledTask") < off.index("STOP.bat")
+    assert 'Join-Path $Root "scripts\\imperium_autostart.ps1"' in build
+
+
+def test_autostart_launcher_parses_under_powershell():
+    import shutil
+    import subprocess
+
+    import pytest
+
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    if not shell:
+        pytest.skip("PowerShell is not installed")
+    script = ROOT / "scripts" / "imperium_autostart.ps1"
+    check = (
+        "$errors = $null; "
+        f"[System.Management.Automation.Language.Parser]::ParseFile('{script}', [ref]$null, [ref]$errors) | Out-Null; "
+        "if ($errors) { $errors | ForEach-Object { $_.Message }; exit 1 }"
+    )
+    done = subprocess.run([shell, "-NoProfile", "-Command", check], capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout + done.stderr

@@ -119,6 +119,8 @@ Get-ChildItem -LiteralPath $TargetPackages -Recurse -File -Filter "RECORD" |
 
 Copy-Item -LiteralPath (Join-Path $Root "START.bat") -Destination $Stage
 Copy-Item -LiteralPath (Join-Path $Root "STOP.bat") -Destination $Stage
+New-Item -ItemType Directory -Force -Path (Join-Path $Stage "scripts") | Out-Null
+Copy-Item -LiteralPath (Join-Path $Root "scripts\imperium_autostart.ps1") -Destination (Join-Path $Stage "scripts")
 $License = Join-Path $Root "LICENSE"
 $Notices = Join-Path $Root "THIRD_PARTY_NOTICES.md"
 if (-not (Test-Path $License)) { throw "The project LICENSE file is missing." }

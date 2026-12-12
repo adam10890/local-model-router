@@ -28,7 +28,7 @@
   const esc = value => String(value ?? "").replace(/[&<>'"]/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"}[ch]));
   const textValue = value => typeof value === "object" && value ? (value[state.lang] || value.en || "") : (value || "");
   const navSimple = [
-    ["home","house","home"],["chat","chat-circle-dots","chat"],["models","cube","models"],["connections","plugs-connected","connections"]
+    ["now","heartbeat","liveNow"],["home","house","home"],["chat","chat-circle-dots","chat"],["models","cube","models"],["connections","plugs-connected","connections"]
   ];
   const navAdvanced = [
     ["advanced/fleet","hard-drives","fleet"],["advanced/routing","git-branch","routing"],["advanced/providers","graphics-card","computeProviders"],["advanced/configuration","file-code","configuration"],["advanced/diagnostics","heartbeat","diagnostics"]
@@ -56,7 +56,8 @@
     route: "home", status: null, setup: null, fleet: null, modelsList: [], harnesses: [], configWritesEnabled: false, cookbook: null, evaluations: null, config: null, budget: null, diagnostics: null, diagnosticsBusy: false,
     modelTab: "recommended", messages: loadChat(), chatDraft: "", renderedMsgCount: 0, chatModel: localStorage.getItem("imperium.chatModel") || "auto", busy: false, aborter: null,
     wizardStep: savedSetup.step, wizard: {runtime:"native", launch:"background", backend:"", channel:"recommended", modelId:"", existingUrl:"", confirmDownloads:false, confirmConfig:false, preferLocal:false, scanned:false,...savedSetup.wizard}, setupPlan: savedSetup.plan, setupFailure: null, setupRunning: false, events: [], eventCursor: 0, progress: 0,
-    apiKey: loadApiKey(), fleetQuery: "", routingRole: "chat", routingStrategy: "balanced_local", routingDecision: null, error: "", statusSeq: 0, appliedStatusSeq: 0, appliedServerGen: 0, lastStatusOkAt: 0, statusStale: false
+    apiKey: loadApiKey(), fleetQuery: "", routingRole: "chat", routingStrategy: "balanced_local", routingDecision: null, error: "", statusSeq: 0, appliedStatusSeq: 0, appliedServerGen: 0, lastStatusOkAt: 0, statusStale: false,
+    live: null, liveError: "", liveFetchedAt: 0
   };
   function saveSetup() { try { localStorage.setItem("imperium.setup",JSON.stringify({step:state.wizardStep,wizard:state.wizard,plan:state.setupPlan})); } catch (_) {} }
   function setWizardStep(step) {
@@ -448,6 +449,106 @@
     const confirmed=state.wizardStep!==5||((!setupNeedsDownload()||state.wizard.confirmDownloads)&&state.wizard.confirmConfig);
     return `<div class="page"><div class="wizard-shell">${wizardSidebar()}<section class="wizard-body"><div class="wizard-content">${wizardContent()}</div>${state.wizardStep<6?`<div class="wizard-actions"><button class="button ghost" data-action="wizard-${state.wizardStep===1?"exit":"back"}">${state.wizardStep===1?t("exit"):t("back")}</button><button class="button primary" data-action="${state.wizardStep===5?"apply-setup":"wizard-next"}" ${canNext&&runtimeReady&&modelReady&&confirmed?"":"disabled"}>${state.wizardStep===5?t("installNow"):t("continue")} ${I("arrow-right")}</button></div>`:""}</section></div></div>`;
   }
+  function liveClock(seconds) {
+    if (seconds === null || seconds === undefined) return t("liveNotRecorded");
+    const whole = Math.max(0, Math.round(Number(seconds)));
+    const minutes = Math.floor(whole / 60);
+    const hours = Math.floor(minutes / 60);
+    const pad = part => String(part).padStart(2, "0");
+    if (hours) return `${hours}:${pad(minutes % 60)}:${pad(whole % 60)}`;
+    return `${minutes}:${pad(whole % 60)}`;
+  }
+  function liveStatusBadge(status) {
+    const names = {running:"liveStatusRunning",waiting:"liveStatusWaiting",stale:"liveStatusStale",dead:"liveStatusDead",failed:"liveStatusFailed",done:"liveStatusDone",cancelled:"liveStatusCancelled",blocked:"liveStatusBlocked"};
+    const tone = {running:"success",waiting:"warning",stale:"warning",dead:"danger",failed:"danger",blocked:"warning"}[status] || "";
+    return `<span class="badge ${tone}">${esc(names[status] ? t(names[status]) : status || t("unknown"))}</span>`;
+  }
+  function liveMetric(label, value) {
+    const missing = value === null || value === undefined;
+    return `<div class="live-metric"><span>${esc(label)}</span><strong class="${missing ? "" : "mono"}">${esc(missing ? t("liveSourceDown") : value)}</strong></div>`;
+  }
+  function livePlacement(model) {
+    const names = {cpu_utility:"liveCpuUtility",gpu:"liveGpu",unmatched:"liveUnmatched",unknown:"liveUnknownPlacement"};
+    return t(names[model?.placement] || "liveUnknownPlacement");
+  }
+  let liveTimer = null;
+  async function pollLive(force=false) {
+    if (state.route !== "now") return;
+    try {
+      const payload = await request("/fleet/live");
+      const changed = JSON.stringify(payload) !== JSON.stringify(state.live) || Boolean(state.liveError);
+      state.live = payload;
+      state.liveError = "";
+      state.liveFetchedAt = Date.now();
+      if (force || changed) render();
+    } catch (error) {
+      const had = state.liveError;
+      state.liveError = error.message || t("liveEndpointDown");
+      if (force || !had || !state.live) render();
+    }
+  }
+  function syncLivePoll() {
+    if (state.route === "now") {
+      if (!liveTimer) {
+        pollLive(true);
+        liveTimer = setInterval(() => pollLive(false), 4000);
+      }
+    } else if (liveTimer) {
+      clearInterval(liveTimer);
+      liveTimer = null;
+    }
+  }
+  function liveTasksHtml(tasks) {
+    if (!tasks || tasks.status === "missing") return `<div class="status-banner warning">${I("warning-circle")}<div><strong>${t("liveJobsMissing")}</strong></div></div>`;
+    if (tasks.status === "unreadable") return `<div class="status-banner warning">${I("warning-circle")}<div><strong>${t("liveJobsUnreadable")}</strong></div></div>`;
+    const groups = tasks.groups || [];
+    const notes = [
+      tasks.lower_bound ? t("liveLowerBound") : "",
+      tasks.record_format === "manifest" ? t("liveManifestNote") : "",
+      tasks.untracked_pages ? t("liveUntracked") : "",
+      tasks.finished_omitted ? t("liveFinishedAside") : ""
+    ].filter(Boolean);
+    const note = notes.length ? `<p class="muted">${notes.map(esc).join("<br>")}</p>` : "";
+    if (!groups.length) return `${note}<div class="empty">${I("list")}<div><h3>${t("liveNoTasks")}</h3></div></div>`;
+    const cards = groups.map(group => {
+      const members = (group.members || []).map(member => `<div class="live-line"><div><strong>${esc(member.title || member.id)}</strong><div class="meta-line"><span>${t("livePage")}: <b>${esc(member.page || t("liveNotRecorded"))}</b></span><span>${t("liveAttempt")}: <b>${esc(member.attempt === null || member.attempt === undefined ? t("liveNotRecorded") : member.attempt)}</b></span><span>${t("liveElapsed")}: <b class="mono">${esc(liveClock(member.elapsed_s))}</b></span><span>${t("liveHeartbeat")}: <b class="mono">${esc(liveClock(member.heartbeat_age_s))}</b></span></div><div class="meta-line"><span>${t("liveModel")}: <b class="mono">${esc(member.model || t("liveNotRecorded"))}</b></span><span>${t("liveLane")}: <b class="mono">${esc(member.lane || t("liveNotRecorded"))}</b></span>${member.session ? `<span class="mono">${esc(member.session)}</span>` : ""}</div></div>${liveStatusBadge(member.status)}</div>`).join("");
+      return `<article class="card"><div class="meta-line"><span class="badge">${esc(group.kind || "task")}</span><span class="mono">${esc(group.id || "")}</span></div><h3>${esc(group.title || group.id)}</h3>${members}</article>`;
+    }).join("");
+    return `${note}<div class="cards">${cards}</div>`;
+  }
+  function liveServersHtml(allocation) {
+    const servers = allocation?.servers || [];
+    if (!servers.length) return `<div class="empty">${I("hard-drives")}<div><h3>${t("liveNoServers")}</h3></div></div>`;
+    return servers.map(server => {
+      if (server.reachable === false) return `<article class="card"><h3 class="mono">${esc(server.id)}</h3><p>${t("liveUnreachable")}</p></article>`;
+      if (server.reachable !== true) return `<article class="card"><h3 class="mono">${esc(server.id)}</h3><p>${t("liveNotProbed")}</p></article>`;
+      const parallel = (server.parallel || []).map(row => `<div class="live-line"><span class="mono">#${esc(row.index)}</span><span>${row.processing ? t("liveBusy") : t("liveIdle")}</span><span>${row.processing ? t("liveOccupantUnknown") : ""}</span></div>`).join("");
+      const serves = (server.serves || []).map(row => `<div class="live-line"><div><strong>${esc(row.label || row.who)}</strong><div class="muted">${esc(row.relation || "")}${row.lane ? ` · <span class="mono">${esc(row.lane)}</span>` : ""}${row.model ? ` · <span class="mono">${esc(row.model)}</span>` : ""}</div></div></div>`).join("");
+      return `<article class="card"><div class="meta-line"><span class="badge">${esc(server.role || "")}</span><span>${t("livePort")}: <b class="mono">${esc(server.port ?? t("liveNotRecorded"))}</b></span></div><h3 class="mono">${esc(server.id)}</h3><div class="live-metrics">${liveMetric(t("liveParallel"), server.parallel_slots)}${liveMetric(t("liveModel"), server.model || t("liveNotRecorded"))}</div>${parallel || `<p class="muted">${t("liveNotRecorded")}</p>`}<h3>${t("liveServes")}</h3>${serves || `<p class="muted">${t("liveNobody")}</p>`}</article>`;
+    }).join("");
+  }
+  function livePage() {
+    const payload = state.live;
+    const refresh = `<button class="button small" data-action="refresh-live">${I("arrow-clockwise")} ${t("refresh")}</button>`;
+    if (!payload && state.liveError) return `<div class="page" data-live-view="now">${pageHeader(t("liveNow"), t("liveNowCopy"), refresh)}<div class="status-banner warning">${I("warning-circle")}<div><strong>${t("liveEndpointDown")}</strong><div class="muted">${esc(state.liveError)}</div></div></div></div>`;
+    if (!payload) return `<div class="page" data-live-view="now">${pageHeader(t("liveNow"), t("liveNowCopy"), refresh)}<p class="muted">${t("loading")}</p></div>`;
+    const budget = payload.allocation?.budget || {};
+    const reservations = payload.allocation?.reservations;
+    const hermes = payload.models?.hermes || {};
+    const workers = payload.models?.workers || [];
+    const routing = payload.routing || {};
+    const fixture = payload.fixture === true ? `<div class="status-banner warning" data-fixture="true">${I("info")}<div><strong>${t("liveFixture")}</strong></div></div>` : "";
+    const stale = state.liveError ? `<div class="status-banner warning">${I("warning-circle")}<div><strong>${t("liveStaleReading")}</strong><div class="muted">${esc(state.liveError)}</div></div></div>` : "";
+    const routingText = routing.fanout_shifts_hermes === true ? t("liveFanoutShift") : hermes.placement === "cpu_utility" ? t("liveHermesOnCpu") : t("liveHermesStays");
+    const holds = Array.isArray(routing.holds) && routing.holds.length ? ` ${t("liveHolds")}: ${routing.holds.join(", ")}` : "";
+    const reserveNote = reservations === null || reservations === undefined
+      ? `<p class="muted">${t("liveSourceDown")}</p>`
+      : reservations.length
+        ? `<div class="cards">${reservations.map(row => `<article class="card"><h3 class="mono">${esc(row.group || "")}</h3><p>${esc(row.member || "")}</p><p class="muted">${esc(row.agent_id || "")}</p></article>`).join("")}</div>`
+        : `<p class="muted">${t("liveNoReservations")}</p>`;
+    const workerCards = workers.length ? workers.map(worker => `<article class="card"><h3>${esc(worker.title || worker.id)}</h3><div class="meta-line"><span>${t("liveModel")}: <b class="mono">${esc(worker.model || t("liveNotRecorded"))}</b></span><span>${t("liveLane")}: <b class="mono">${esc(worker.lane || t("liveNotRecorded"))}</b></span><span>${esc(livePlacement(worker))}</span></div></article>`).join("") : `<p class="muted">${t("liveNoWorkers")}</p>`;
+    return `<div class="page" data-live-view="now">${pageHeader(t("liveNow"), t("liveNowCopy"), refresh)}${fixture}${stale}<p class="muted">${esc(routingText + holds)}</p><section><div class="section-title"><h2>${t("liveTasks")}</h2></div>${liveTasksHtml(payload.tasks)}</section><div class="live-split"><section><div class="section-title"><h2>${t("liveSlots")}</h2></div><div class="live-metrics">${liveMetric(t("livePool"), budget.pool_tokens)}${liveMetric(t("liveBudget"), budget.budget_tokens)}${liveMetric(t("liveNeff"), budget.n_eff)}${liveMetric(t("liveKv"), budget.kv_used_tokens)}</div><p class="muted">${t("liveKvHint")}${budget.cooling ? ` · ${t("liveCooling")}` : ""}</p>${payload.allocation?.status === "unavailable" ? `<div class="status-banner warning">${I("warning-circle")}<div>${t("liveSourceDown")}</div></div>` : ""}${liveServersHtml(payload.allocation)}<h3>${t("liveReservations")}</h3>${reserveNote}</section><section><div class="section-title"><h2>${t("liveHermes")}</h2></div><article class="card"><div class="meta-line"><span class="badge primary">${esc(livePlacement(hermes))}</span>${hermes.port != null ? `<span class="mono">${esc(hermes.port)}</span>` : ""}</div><h3>${esc(hermes.model || t("liveNotRecorded"))}</h3><div class="meta-line"><span>${t("livePin")}: <b class="mono">${esc(hermes.pin || t("liveNotRecorded"))}</b></span><span>${t("liveLane")}: <b class="mono">${esc(hermes.lane || t("liveNotRecorded"))}</b></span><span>${t("liveGpuProfile")}: <b class="mono">${esc(hermes.gpu_profile_loaded || hermes.gpu_profile_desired || t("liveNotRecorded"))}</b></span></div></article><h2>${t("liveWorkers")}</h2><div class="cards">${workerCards}</div></section></div></div>`;
+  }
   function render(opts={}) {
     const routeChanged=Boolean(opts.routeChanged);
     const mainEl=document.getElementById("main");
@@ -464,7 +565,7 @@
     const prevMsgCount=state.renderedMsgCount||0;
     renderNav(); applyPreferences(); renderAlerts();
     let html;
-    if (state.route.startsWith("setup")) html=wizardPage(); else if (state.route==="home") html=homePage(); else if (state.route==="chat") html=chatPage(); else if (state.route.startsWith("models")) html=modelsPage(); else if (state.route==="connections") html=connectionsPage(); else if (state.route==="advanced/fleet") html=fleetPage(); else if (state.route==="advanced/routing") html=routingPage(); else if (state.route==="advanced/providers") html=providersView(); else if (state.route==="advanced/configuration") html=configurationPage(); else html=diagnosticsPage();
+    if (state.route.startsWith("setup")) html=wizardPage(); else if (state.route==="now") html=livePage(); else if (state.route==="home") html=homePage(); else if (state.route==="chat") html=chatPage(); else if (state.route.startsWith("models")) html=modelsPage(); else if (state.route==="connections") html=connectionsPage(); else if (state.route==="advanced/fleet") html=fleetPage(); else if (state.route==="advanced/routing") html=routingPage(); else if (state.route==="advanced/providers") html=providersView(); else if (state.route==="advanced/configuration") html=configurationPage(); else html=diagnosticsPage();
     mainEl.innerHTML=html;
     const msgAdded=state.messages.length>prevMsgCount;
     state.renderedMsgCount=state.messages.length;
@@ -503,6 +604,7 @@
     document.getElementById("mobile-menu").setAttribute("aria-expanded","false");
     if (route.startsWith("setup")) saveSetup();
     render({routeChanged:true});
+    syncLivePoll();
   }
   function openDrawer(title,body) { const drawer=document.getElementById("drawer");if(!drawer.classList.contains("open"))drawerReturnFocus=document.activeElement;document.getElementById("drawer-title").textContent=title;document.getElementById("drawer-body").innerHTML=body;drawer.classList.add("open");requestAnimationFrame(()=>drawer.querySelector('[data-action="close-drawer"]')?.focus()); }
   function closeDrawer() { const drawer=document.getElementById("drawer");const wasOpen=drawer.classList.contains("open");drawer.classList.remove("open");if(wasOpen&&drawerReturnFocus?.isConnected)drawerReturnFocus.focus();drawerReturnFocus=null; }
@@ -551,6 +653,7 @@
     if(action==="stop-chat")state.aborter?.abort();
     if(action==="retry-chat"){const last=[...state.messages].reverse().find(m=>m.role==="user");state.messages=state.messages.filter(m=>!m.error);if(last)sendChat(last.content);}
     if(action==="refresh")loadData();
+    if(action==="refresh-live")pollLive(true);
     if(action==="run-diagnostics")runDiagnostics(false);
     if(action==="export-diagnostics")runDiagnostics(true);
     if(action==="show-config")openDrawer(t("rawPreview"),`<pre class="json">${esc(JSON.stringify(state.config,null,2))}</pre>`);
@@ -586,5 +689,5 @@
   window.addEventListener("online",()=>pollGpuStatus(true));
   function tick(){document.getElementById("clock").textContent=new Intl.DateTimeFormat(state.lang==="he"?"he-IL":"en-US",{dateStyle:"medium",timeStyle:"short"}).format(new Date());if(isStatusStale())render();}
   tick();setInterval(tick,30000);setInterval(pollGpuStatus,3000);
-  const initial=location.hash.replace(/^#\//,"");state.route=initial||"home";if(setupStepByRoute[state.route])state.wizardStep=setupStepByRoute[state.route];if(state.route==="setup"&&savedSetup.step>1)state.route=setupRoutes[savedSetup.step-1];applyPreferences();renderNav();render({routeChanged:true});loadData();
+  const initial=location.hash.replace(/^#\//,"");state.route=initial||"home";if(setupStepByRoute[state.route])state.wizardStep=setupStepByRoute[state.route];if(state.route==="setup"&&savedSetup.step>1)state.route=setupRoutes[savedSetup.step-1];applyPreferences();renderNav();render({routeChanged:true});loadData();syncLivePoll();
 })();

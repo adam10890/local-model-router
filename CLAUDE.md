@@ -59,3 +59,4 @@ Every handoff must include:
 - files changed
 - verification commands and results
 - follow-up risks or manual checks
+- development debt paid, still open, or added (`docs/dev-debt.md`)

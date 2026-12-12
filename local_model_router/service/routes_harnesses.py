@@ -18,6 +18,7 @@ from .context import (
     _context_for_pinned_model,
     _openai_error,
     _pin_model_allowed,
+    slot_context_tokens,
 )
 from .routes_openai import handle_chat_completions
 
@@ -214,11 +215,19 @@ async def harness_models(ctx: RouterContext, request: Request) -> JSONResponse:
     if isinstance(resolved, JSONResponse):
         return resolved
     profile, connection = resolved
+    if profile.harness_id == "hermes":
+        await ctx.triggers.reconcile_fanout(ctx)
+        try:
+            connection = ctx.harness_profiles.resolve(profile.harness_id, connection.name)
+        except (HarnessConfigError, KeyError):
+            pass
     mark_harness_activity(ctx, profile, connection, "connected")
     capabilities = _capabilities_for_pinned_model(
         connection.model, ctx.observer.get_slots(), ctx.upstreams
     )
     gpu_status = ctx.hermes_watcher.snapshot() if ctx.hermes_watcher is not None else {}
+    on_cpu = profile.harness_id == "hermes" and connection.model == ctx.triggers.policy.cpu_standby_slot
+    cpu_limit = slot_context_tokens(ctx, connection.model) if on_cpu else None
     slots = ctx.observer.get_slots()
     slot_ids = {str(slot.get("id") or "") for slot in slots}
     model_ids = ["local"]
@@ -241,7 +250,7 @@ async def harness_models(ctx: RouterContext, request: Request) -> JSONResponse:
                 "created": 0,
                 "owned_by": profile.harness_id,
                 "capabilities": capabilities,
-                "context_size": gpu_status.get("effective_n_ctx") if profile.harness_id == "hermes" else None,
+                "context_size": cpu_limit if on_cpu else gpu_status.get("effective_n_ctx") if profile.harness_id == "hermes" else None,
                 "meta": {
                     "harness_id": profile.harness_id,
                     "connection": connection.name,
@@ -251,9 +260,9 @@ async def harness_models(ctx: RouterContext, request: Request) -> JSONResponse:
                         {
                             "selected_model": gpu_status.get("desired"),
                             "loaded_profile": gpu_status.get("loaded"),
-                            "configured_n_ctx": gpu_status.get("configured_n_ctx"),
-                            "effective_n_ctx": gpu_status.get("effective_n_ctx"),
-                            "context_source": gpu_status.get("context_source"),
+                            "configured_n_ctx": cpu_limit if on_cpu else gpu_status.get("configured_n_ctx"),
+                            "effective_n_ctx": cpu_limit if on_cpu else gpu_status.get("effective_n_ctx"),
+                            "context_source": "cpu_slot" if on_cpu else gpu_status.get("context_source"),
                         }
                         if profile.harness_id == "hermes"
                         else {}

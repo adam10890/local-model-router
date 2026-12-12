@@ -21,6 +21,12 @@
 - [ ] `changes/<n>-<slug>.md` fragment added
 - [ ] G4 privacy check: no secrets, local paths, or prompt bodies in telemetry/previews/tests
 
+## Development debt (`docs/dev-debt.md`)
+
+- Paid: <!-- D<n>, the command, and what you saw; or none -->
+- Still open, could not run here: <!-- D<n> and why; or none -->
+- Added: <!-- D<n>; or none -->
+
 ## ADR Handoff
 
 - Created: none

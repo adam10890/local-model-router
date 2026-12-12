@@ -4,8 +4,52 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Security
+
+- The repository is public, so tracked files must not carry personal or
+  machine-local data. `tests/test_repo_hygiene.py` fails on a real Windows
+  user path, a personal email, a phone number, a WhatsApp ID, a LAN address,
+  or a machine name in any tracked file, and checks that `.gitignore` keeps
+  local state out and templates in. `.gitignore` now covers `.env.*`, key
+  and credential files, runtime state, model weights, `node_modules/`, agent
+  and editor local settings, and all of `output/`. The optional Studio
+  integration test reads `IMPERIUM_STUDIO_PY` or the home folder instead of
+  a hardcoded user path. Package version `0.25.1`.
+
 ### Added
 
+- While a Pi fanout holds capacity reservations, Hermes (`hermes/default`)
+  moves to `utility_cpu` through the existing trigger hold, and returns to
+  the GPU slot after the last reservation has been gone for `T_cool`. Pi
+  keeps the GPU. `N_eff` counts Pi members only once that shift has landed;
+  if Hermes is still on the GPU, it counts as one extra seat. Solo Hermes,
+  with no reservations, still receives `P - M`. An in-flight Hermes reply
+  finishes on the slot it already selected. A prompt that does not fit the
+  CPU window is rejected with `cpu_context_exceeded`; a completion limit
+  that does not fit is capped. `context_budget.fanout_shifts_hermes` reports
+  the live shift. Proposed ADR-0028. The dashboard's Now page shows
+  the shift. Package version `0.25.0`.
+- Hermes plugin `whatsapp-receipt-acks`: a short WhatsApp receipt when Hermes
+  starts a task, and another when a message is queued behind a running task.
+  Tool steps stay hidden. Package version `0.24.1`.
+- A live **Now** page in the dashboard and `GET /fleet/live` show running
+  Pi and launch jobs, llama-server slots and reservations, and where Hermes
+  and the Pi workers are pinned. Missing sources show as unavailable, not as
+  zero. Jobs are read from the delegated worker's own folder. Package
+  version `0.24.0`.
+- Fanout workers keep a 120-second lease (owner pid, heartbeat, attempt) that
+  the dispatcher refreshes. A dead owner or an expired heartbeat releases the
+  reservation. Pi fanout and Pi launch use `pi --mode rpc`, so `stop` can
+  abort the turn and kill the process tree, and `steer` / `follow-up` can
+  reach a live worker. Fanout checks `GET /fleet/capacity` before spawn.
+  Each job writes one terminal record. Pi's last answer is the job output, so
+  `BLOCKED:` still works. `stop` sends abort before it kills, never kills a
+  job that already ended, and records `cancelled` in maakav and Pen & Paper.
+  A live owner is not treated as stale after host sleep. A fanout group name
+  can run again after its run ended, and a second live run of that name is
+  refused.
+  `list-jobs` counts unreadable manifests and reports a lower bound. Proposed
+  ADR-0027. Package version `0.23.0`.
 - Reply speed is measured per slot. The router reads llama-server `timings`
   from each finished local reply, streamed or not, and `GET /fleet/capacity`
   shows reading and writing tok/s by the number of parallel requests under
@@ -75,6 +119,13 @@ All notable changes to this project are documented here.
     to `b12359` after live RTX 4090 verification with existing server flags locked.
 
 ### Fixed
+
+- Imperium starts again after a Windows reboot. `STOP.bat` used to disable the
+  `Imperium_Router` autostart task for good; it now pauses it for the session,
+  and the next sign-in, boot, or `START.bat` starts Imperium. `START.bat`
+  turns autostart back on, `-Action off` is the only persistent off, and the
+  launcher `scripts/imperium_autostart.ps1` is now in the repository and the
+  Windows bundle. Package version `0.23.1`.
 
 - Capacity admission books realistic request sizes. A request without an output
   limit was booked as 256 output tokens even when the router forwards a default
