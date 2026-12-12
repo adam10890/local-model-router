@@ -9,6 +9,11 @@
 - [ ] `python tools/adr.py lint --base origin/main`
 - [ ] `git diff --check`
 
+## DOX
+
+- [ ] Every `AGENTS.md` on the route to each touched path reviewed and updated
+- Changed: <!-- list AGENTS.md files, or "none — <reason>" -->
+
 ## Release Governance (`RELEASE.md`)
 
 - [ ] `local_model_router/__init__.py` bumped (if code changed)
