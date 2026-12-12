@@ -217,7 +217,19 @@ def test_main_manifest_lease_and_terminal_shapes(tmp_path):
 
 
 def test_jobs_root_comes_from_the_worker_env(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+
+    from local_model_router.service.live_jobs import jobs_root
+
+    scripts = Path(__file__).resolve().parents[1] / "integrations" / "hermes"
+    sys.path.insert(0, str(scripts / "delegated-worker" / "scripts"))
+    import worker_dispatch
+
     monkeypatch.delenv("WORKER_JOBS_DIR", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    # Unset, both sides fall back to the same folder under LOCALAPPDATA.
+    assert jobs_root() == worker_dispatch.jobs_dir()
     assert read_live_jobs()["status"] == "missing"
     monkeypatch.setenv("WORKER_JOBS_DIR", str(tmp_path))
     assert read_live_jobs()["status"] == "ok"
@@ -229,3 +241,47 @@ def test_default_alive_checks_this_process():
     assert default_alive(True) is False
     assert default_alive(0) is False
     assert default_alive("nope") is False
+
+
+def test_ended_folders_are_not_listed_or_capped(tmp_path):
+    root = tmp_path / "jobs"
+    for index in range(210):  # more ended jobs than the scan cap
+        _write(root / f"old-{index:03d}" / "manifest.json", {"job_id": f"old-{index}"})
+        _write(root / f"old-{index:03d}" / "result.json", {"status": "done"})
+    recovered = root / "fanout" / "g" / "a"
+    _write(
+        recovered / "manifest.json",
+        {"job_id": "g-a", "group": "g", "member": "a", "state": "dead"},
+    )
+    _write(recovered / "terminal.json", {"status": "dead", "terminal": True})
+    launch = root / "zzz-launch"
+    _write(
+        launch / "manifest.json",
+        {"job_id": "zzz-launch", "state": "running", "runner_pid": 12},
+    )
+    _write(
+        launch / "lease.json",
+        {"owner_pid": 7, "heartbeat_at": 100.0, "ttl_seconds": 120, "released": True},
+    )
+    claude = root / "zzz-claude"
+    _write(
+        claude / "manifest.json",
+        {
+            "job_id": "zzz-claude",
+            "executor": "claude",
+            "state": "running",
+            "runner_pid": 7,
+        },
+    )
+
+    body = read_live_jobs(root, now=150.0, alive=_alive)
+
+    states = {
+        item["id"]: item["status"]
+        for group in body["groups"]
+        for item in group["members"]
+    }
+    # A recovered dead page has a terminal record: it ended, so it is not "now".
+    assert states == {"zzz-launch": "dead", "zzz-claude": "running"}
+    assert body["finished_omitted"] == 211
+    assert body["lower_bound"] is False

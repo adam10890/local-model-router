@@ -3,15 +3,11 @@
 The on-disk layout belongs to ``worker_dispatch``. This module only reads it.
 Imperium does not store the jobs (ADR-0017).
 
-``main`` writes ``manifest.json`` and, when the job ends, ``result.json``.
-A directory with no result is ``running``, which is what ``read_jobs`` reports.
-PR #66 adds ``lease.json`` (owner pid, heartbeat, attempt) and one
-``terminal.json``. Those files are recognized here when they are present.
-If that format's field names move after the merge, this is the only module
-that has to change.
-
-# ponytail: the stale check matches helpers/stale_heartbeat.py on PR #66.
-# Call that helper from here once it is on main, instead of keeping a copy.
+A job folder holds ``manifest.json`` and, while a worker runs, ``lease.json``
+(owner pid, heartbeat, attempt). The job has ended once ``terminal.json`` or
+``result.json`` exists, whatever status it records. If the format moves, this
+is the only router module that has to change. The stale rule is
+``helpers/stale_heartbeat.py``, the same one the executor uses.
 """
 
 from __future__ import annotations
@@ -22,6 +18,8 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
+
+from local_model_router.helpers.stale_heartbeat import is_stale
 
 _ID = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
 _SECRET = re.compile(
@@ -34,12 +32,13 @@ _READ_CAP = 65536
 _LEASE_TTL_S = 120
 
 
-def jobs_root() -> Optional[Path]:
-    """Same root ``worker_dispatch.jobs_dir`` uses. ``None`` when it is unset."""
+def jobs_root() -> Path:
+    """The same root as ``worker_dispatch.jobs_dir``, default included."""
     base = os.environ.get("WORKER_JOBS_DIR")
     if base and base.strip():
         return Path(base.strip())
-    return None
+    local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(local) / "hermes" / "delegated-worker" / "jobs"
 
 
 def default_alive(pid: object) -> bool:
@@ -78,17 +77,14 @@ def _windows_pid_alive(pid: int) -> bool:
 def _lease_stale(
     lease: dict[str, Any], now_s: float, alive: Callable[[object], bool]
 ) -> bool:
-    pid = lease.get("owner_pid")
-    if pid is not None and not alive(pid):
-        return True
     heartbeat = lease.get("heartbeat_at")
-    ttl = lease.get("ttl_seconds")
-    if ttl is None:
-        ttl = _LEASE_TTL_S
-    try:
-        return float(now_s) - float(heartbeat) > float(ttl)
-    except (TypeError, ValueError):
-        return True
+    return is_stale(
+        0 if heartbeat is None else heartbeat,
+        now_s,
+        lease.get("ttl_seconds") or _LEASE_TTL_S,
+        pid=lease.get("owner_pid"),
+        alive=alive,
+    )
 
 
 def _read_json(path: Path) -> Optional[dict[str, Any]]:
@@ -167,27 +163,22 @@ def _model(directory: Path) -> tuple[Optional[str], Optional[str]]:
 
 def _state(
     manifest: Optional[dict[str, Any]],
-    result: Optional[dict[str, Any]],
     lease: Optional[dict[str, Any]],
-    terminal: Optional[dict[str, Any]],
     now_s: float,
     alive: Callable[[object], bool],
 ) -> str:
-    if isinstance(terminal, dict) and terminal.get("status"):
-        return str(terminal["status"])
-    if isinstance(lease, dict) and not lease.get("released") and not result:
+    if isinstance(lease, dict) and not lease.get("released"):
         if _lease_stale(lease, now_s, alive):
             pid = lease.get("owner_pid")
             if pid is not None and not alive(pid):
                 return "dead"
             return "stale"
-    if isinstance(result, dict) and result.get("status"):
-        return str(result["status"])
     declared = manifest.get("state") if isinstance(manifest, dict) else None
-    if declared in _ACTIVE or declared in _FINISHED:
+    # A manifest that says "running" is checked against its runner below.
+    if declared != "running" and (declared in _ACTIVE or declared in _FINISHED):
         return str(declared)
     runner = manifest.get("runner_pid") if isinstance(manifest, dict) else None
-    if runner and not result and not alive(runner):
+    if runner and not alive(runner):
         return "dead"
     if manifest is not None:
         return "running"
@@ -209,13 +200,11 @@ def _attempt(*sources: Optional[dict[str, Any]]) -> Optional[int]:
 def _row(
     directory: Path,
     manifest: Optional[dict[str, Any]],
-    result: Optional[dict[str, Any]],
     lease: Optional[dict[str, Any]],
-    terminal: Optional[dict[str, Any]],
     now_s: float,
     alive: Callable[[object], bool],
 ) -> dict[str, Any]:
-    state = _state(manifest, result, lease, terminal, now_s, alive)
+    state = _state(manifest, lease, now_s, alive)
     manifest = manifest or {}
     group = _token((lease or {}).get("group")) or _token(manifest.get("group"))
     member = _token((lease or {}).get("member")) or _token(manifest.get("member"))
@@ -240,7 +229,7 @@ def _row(
         "group": group,
         "executor": _token(manifest.get("executor")),
         "status": state if isinstance(state, str) else "untracked",
-        "attempt": _attempt(lease, terminal, manifest, result),
+        "attempt": _attempt(lease, manifest),
         "elapsed_s": None if started is None else max(0.0, round(now_s - started, 1)),
         "heartbeat_at": heartbeat,
         "heartbeat_age_s": None
@@ -260,7 +249,7 @@ def read_live_jobs(
 ) -> dict[str, Any]:
     """Active jobs only. A missing root is not an empty list."""
     path = jobs_root() if root is None else root
-    if path is None or not path.exists():
+    if not path.exists():
         return _closed("missing")
     if not path.is_dir():
         return _closed("unreadable")
@@ -285,6 +274,12 @@ def read_live_jobs(
             if "brief.md" in filenames or "models.json" in filenames:
                 untracked += 1
             continue
+        dirnames[:] = []  # below a job folder are the worker's own files
+        if "terminal.json" in filenames or "result.json" in filenames:
+            # Ended, whatever it says (a recovered dead page included). Not
+            # read, and not counted against the cap: the folder keeps growing.
+            finished += 1
+            continue
         seen += 1
         if seen > _MAX_DIRS:
             unreadable += 1
@@ -297,9 +292,7 @@ def read_live_jobs(
         lease = _read_json(directory / "lease.json") if has_lease else None
         if has_lease and lease is None:
             unreadable += 1
-        result = _read_json(directory / "result.json")
-        terminal = _read_json(directory / "terminal.json")
-        item = _row(directory, manifest, result, lease, terminal, moment, check)
+        item = _row(directory, manifest, lease, moment, check)
         if item["status"] in _ACTIVE:
             rows.append(item)
         elif item["status"] in _FINISHED:
