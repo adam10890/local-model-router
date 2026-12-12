@@ -1,5 +1,7 @@
 # Fanout leases, steerable Pi workers, and an honest census
 
+Package version `0.23.0`.
+
 ## Added
 
 - Per-member fanout lease files (owner pid, heartbeat, attempt) with a 120-second
