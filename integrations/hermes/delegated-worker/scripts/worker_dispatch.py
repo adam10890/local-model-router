@@ -697,6 +697,7 @@ def cmd_run_job(a):
 
 PI_TOOLS = "read,edit,write,bash"
 _MEMBER_NAME = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+_OUTCOME_LOCK = threading.Lock()
 _CLOUD_ENV = {
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -1200,15 +1201,16 @@ def run_fanout(
             pnp_ok = False
             if wrote:
                 try:
-                    rec = scribe_sink.record_worker_outcome(
-                        group,
-                        job["member"],
-                        "pi",
-                        status,
-                        summary,
-                        [f"page {job['member']}"],
-                        blockers="" if status == "done" else summary,
-                    )
+                    with _OUTCOME_LOCK:
+                        rec = scribe_sink.record_worker_outcome(
+                            group,
+                            job["member"],
+                            "pi",
+                            status,
+                            summary,
+                            [f"page {job['member']}"],
+                            blockers="" if status == "done" else summary,
+                        )
                     pnp_ok = bool(rec["ok"])
                 except Exception:
                     pnp_ok = False

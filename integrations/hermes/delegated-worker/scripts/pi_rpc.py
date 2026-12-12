@@ -120,24 +120,32 @@ class PiSession:
         self._stderr = threading.Thread(target=self._drain_stderr, daemon=True)
         self._stderr.start()
 
-    def command(self, kind: str, fields: dict | None = None, timeout: float = 30):
+    def start(self, kind: str, fields: dict | None = None):
+        """Write one command and return the waiter. The caller decides how long to wait."""
         self._seq += 1
         ident = f"req-{self._seq}"
         body = {"id": ident, "type": kind}
         if fields:
             body.update(fields)
-        box = {"event": threading.Event(), "record": None}
+        box = {"id": ident, "event": threading.Event(), "record": None}
         with self._lock:
             self._pending[ident] = box
         self._write(body)
-        if not box["event"].wait(timeout):
-            with self._lock:
-                self._pending.pop(ident, None)
-            raise PiRpcError("rpc_timeout")
-        record = box["record"] or {}
+        return box
+
+    def finish(self, box: dict):
+        record = box.get("record") or {}
         if not record.get("success", False):
             raise PiRpcError("rpc_rejected")
         return record
+
+    def command(self, kind: str, fields: dict | None = None, timeout: float = 30):
+        box = self.start(kind, fields)
+        if not box["event"].wait(timeout):
+            with self._lock:
+                self._pending.pop(box["id"], None)
+            raise PiRpcError("rpc_timeout")
+        return self.finish(box)
 
     def prompt(self, message: str, timeout: float = 30):
         self.settled.clear()
@@ -160,6 +168,15 @@ class PiSession:
             except OSError:
                 pass
 
+    def _fail_pending(self) -> None:
+        """Unblock every command waiting on a pipe that has closed."""
+        with self._lock:
+            pending = list(self._pending.values())
+            self._pending.clear()
+        for box in pending:
+            box["record"] = {"success": False, "error": "rpc_closed"}
+            box["event"].set()
+
     def _write(self, body: dict) -> None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8") + b"\n"
         stdin = self.proc.stdin
@@ -177,6 +194,7 @@ class PiSession:
             # until the buffer fills, and a short JSON record would never arrive.
             line = stream.readline()
             if not line:
+                self._fail_pending()
                 break
             if line.endswith(b"\r\n"):
                 line = line[:-2]
@@ -255,11 +273,44 @@ def run_prompt(
     session = PiSession(argv, env, cwd)
     if on_session is not None:
         on_session(session)
-    try:
+
+    def _cancelled():
         try:
-            accepted = session.prompt(message, timeout=min(30, timeout))
+            session.abort(timeout=5)
+        except PiRpcError:
+            pass
+        kill(session.proc.pid)
+        return -15, "cancelled"
+
+    try:
+        session.settled.clear()
+        try:
+            pending = session.start("prompt", {"message": message})
         except PiRpcError:
             return 1, "worker did not accept the prompt"
+        deadline = time.monotonic() + timeout
+        accepted = None
+        while time.monotonic() < deadline and accepted is None:
+            if beat is not None:
+                beat()
+            if control is not None and (control / "stop.request").is_file():
+                return _cancelled()
+            if pending["event"].wait(0.05):
+                try:
+                    accepted = session.finish(pending)
+                except PiRpcError:
+                    return 1, "worker did not accept the prompt"
+                break
+            if session.proc.poll() is not None:
+                return (
+                    session.proc.returncode
+                    if session.proc.returncode is not None
+                    else 1,
+                    "worker exited",
+                )
+        if accepted is None:
+            kill(session.proc.pid)
+            return -1, "TIMEOUT"
         disposition = (accepted.get("data") or {}).get("disposition")
         if disposition == "handled":
             session.close()
