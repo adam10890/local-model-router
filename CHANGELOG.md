@@ -4,6 +4,18 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Security
+
+- The repository is public, so tracked files must not carry personal or
+  machine-local data. `tests/test_repo_hygiene.py` fails on a real Windows
+  user path, a personal email, a phone number, a WhatsApp ID, a LAN address,
+  or a machine name in any tracked file, and checks that `.gitignore` keeps
+  local state out and templates in. `.gitignore` now covers `.env.*`, key
+  and credential files, runtime state, model weights, `node_modules/`, agent
+  and editor local settings, and all of `output/`. The optional Studio
+  integration test reads `IMPERIUM_STUDIO_PY` or the home folder instead of
+  a hardcoded user path. Package version `0.25.1`.
+
 ### Added
 
 - While a Pi fanout holds capacity reservations, Hermes (`hermes/default`)

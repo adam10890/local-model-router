@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -807,7 +808,10 @@ def test_old_completion_leaves_the_newer_job_upcoming(tmp_path, monkeypatch):
     manager_cls._instance = None
 
 
-_STUDIO_PY = Path(r"C:\Users\frant\ImperiumStudio\skill\imperium-studio\scripts\studio.py")
+_STUDIO_PY = Path(
+    os.environ.get("IMPERIUM_STUDIO_PY")
+    or Path.home() / "ImperiumStudio" / "skill" / "imperium-studio" / "scripts" / "studio.py"
+)
 
 
 def test_cmd_run_boundaries_feed_isolated_fleet_status(tmp_path, monkeypatch):
