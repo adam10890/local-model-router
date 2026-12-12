@@ -764,14 +764,17 @@ def test_lease_helpers_outside_the_repo_and_small_guards(tmp_path, monkeypatch):
     monkeypatch.setattr(pi_rpc.subprocess, "run", lambda *_a, **_k: _Done(0))
     assert pi_rpc.kill_process_tree(4) is True
 
-    monkeypatch.setattr(pi_rpc.os, "name", "posix")
-    monkeypatch.setattr(
-        pi_rpc.os, "killpg", lambda *_a: (_ for _ in ()).throw(OSError("not a leader"))
-    )
-    killed = []
-    monkeypatch.setattr(pi_rpc.os, "kill", lambda pid, _sig: killed.append(pid))
-    assert pi_rpc.kill_process_tree(9) is True
-    assert killed == [9]
+    if hasattr(os, "killpg"):
+        monkeypatch.setattr(pi_rpc.os, "name", "posix")
+        monkeypatch.setattr(
+            pi_rpc.os,
+            "killpg",
+            lambda *_a: (_ for _ in ()).throw(OSError("not a leader")),
+        )
+        killed = []
+        monkeypatch.setattr(pi_rpc.os, "kill", lambda pid, _sig: killed.append(pid))
+        assert pi_rpc.kill_process_tree(9) is True
+        assert killed == [9]
 
     member = tmp_path / "m"
     member.mkdir()
