@@ -2,7 +2,9 @@
 
 The main agent (Hermes) is the *orchestrator*: it decides WHAT to do. This
 module is the *resource plane*: it decides whether a new sub-agent terminal may
-run right now, on what pinned model, and kills zombies that stop heartbeating.
+run right now, on what pinned model, and drops zombies whose heartbeat is stale.
+The expiry rule lives in ``helpers/stale_heartbeat.py`` and is the same rule
+the executor uses for fanout leases. This module does not keep a second one.
 It never decides what a sub does.
 
 MVP isolation = **logical terminal**: a registry slot with a pinned model +
@@ -24,6 +26,8 @@ from typing import Any, Awaitable, Callable, Optional
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from ..helpers.stale_heartbeat import credit_stall, is_stale
 
 logger = logging.getLogger(__name__)
 
@@ -275,7 +279,7 @@ class SwarmTerminalRegistry:
                     dead.append(terminal_id)
                     del self._terminals[terminal_id]
                     continue
-                if now - terminal.last_heartbeat > terminal.ttl_seconds:
+                if is_stale(terminal.last_heartbeat, now, terminal.ttl_seconds):
                     dead.append(terminal_id)
                     del self._terminals[terminal_id]
                     logger.info("Swarm: reaped zombie terminal %s", terminal_id)
@@ -299,7 +303,9 @@ class SwarmTerminalRegistry:
                     logger.warning("Swarm: reaper stalled %.0fs; not charging it to terminals", stalled)
                     async with self._lock:
                         for terminal in self._terminals.values():
-                            terminal.last_heartbeat = min(now, terminal.last_heartbeat + stalled)
+                            terminal.last_heartbeat = credit_stall(
+                                terminal.last_heartbeat, now, stalled
+                            )
                 await self.sweep(now)
             except Exception:
                 logger.exception("Swarm: sweep failed; reaper keeps running")

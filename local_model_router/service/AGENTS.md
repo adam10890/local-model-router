@@ -50,6 +50,8 @@ point: `__main__.py` (`python -m local_model_router`).
   containers or edit `AGENTS.md` files directly.
 - `swarm_gate.py` owns the opt-in swarm terminal registry. It grants a
   logical slot; it does not choose the sub-agent's task or spawn a process.
+  Heartbeat expiry is `helpers/stale_heartbeat.py`, the same rule the
+  executor uses for fanout leases.
 
 ## Local Contracts
 
