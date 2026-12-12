@@ -55,6 +55,28 @@ The rule that makes every agent read and pay this ledger lives in the root
      `stop --job-id <job_id>` returns `terminal: false` and kills nothing.
   3. Close the two `debt D2` commitments in maakav.
 
+### D3. Live Hermes pin during a Pi fanout
+
+- **Owed by:** the Hermes fanout-hold change (branch
+  `cursor/hermes-fanout-cpu-hold-9ebc`).
+- **Why open:** the pin move, the CPU context cap, and the restore after
+  `T_cool` were verified with hermetic fakes. This session has no Windows
+  workstation, no live llama.cpp slots, and no WhatsApp Hermes.
+- **Needs:** the operator machine, Imperium with `slot_chat` and `utility_cpu`
+  (port 8089) up, and the Hermes gateway pointed at
+  `/harnesses/hermes/v1`.
+- **Check:**
+  1. With no fanout, `GET /fleet/triggers` shows `hermes_pin` on the GPU slot
+     and `GET /fleet/capacity` shows `context_budget.budget_tokens` equal to
+     `P - M`. A Hermes turn completes on that GPU slot.
+  2. Start a real Pi fanout. Pass: `active_holds` contains `pi_fanout`,
+     `fanout_shifts_hermes` is true, `hermes_pin` is `utility_cpu`, and
+     `GET /harnesses/hermes/v1/models` reports the CPU window. A Hermes turn
+     started before the reserve still completes. The next Hermes turn
+     completes on port 8089. Pi stays on the GPU slot.
+  3. After the fanout releases and `T_cool` elapses, Hermes is back on the
+     GPU slot and a turn completes there with the full solo window.
+
 ## Paid
 
 None yet.

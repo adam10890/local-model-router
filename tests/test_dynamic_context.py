@@ -63,6 +63,24 @@ def test_scale_down_cooldown_matches_poll_interval():
     assert scale_down_cooldown_s() == max(2 * 15.0, 30.0)
 
 
+def test_hermes_on_gpu_counts_as_one_seat_and_solo_stays_full():
+    monitor = _monitor()
+    monitor.reservations.reserve("job", ["a", "b"], 600)
+    assert monitor.context_budget_tokens() == context_budget(POOL, 2)
+    monitor.hermes_shares_gpu = True
+    assert monitor.gpu_n_eff() == 3
+    assert monitor.context_budget_tokens() == context_budget(POOL, 3)
+    monitor.seed_slot("utility_cpu", total_slots=1, n_ctx=32768, role="utility")
+    assert monitor.view_for("utility_cpu").n_eff == 1
+    assert monitor.view_for("slot_chat").n_eff == 3
+    monitor.reservations.release("job", "a")
+    monitor.reservations.release("job", "b")
+    assert monitor.gpu_n_eff() == 1
+    assert monitor.context_budget_tokens() == context_budget(POOL, 1)
+    monitor.fanout_shifts_hermes = True
+    assert monitor.snapshot()["context_budget"]["fanout_shifts_hermes"] is True
+
+
 def test_solo_hermes_gets_full_pool_minus_margin():
     monitor = _monitor()
     assert monitor.reservations.active_count() == 0

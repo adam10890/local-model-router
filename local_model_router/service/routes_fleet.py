@@ -104,6 +104,7 @@ async def fleet_capacity(ctx: RouterContext, request: Request) -> JSONResponse:
     """Live capacity snapshot and admission-reason counts. No prompt bodies."""
     if ctx.capacity is None:
         return JSONResponse({"ok": False, "slots": {}, "reasons": {}, "queues": {}})
+    await ctx.triggers.reconcile_fanout(ctx)
     payload = ctx.capacity.snapshot()
     payload["queues"] = {
         **payload.get("queues", {}),
@@ -145,6 +146,7 @@ async def fleet_capacity_reserve(ctx: RouterContext, request: Request) -> JSONRe
         )
     except ValueError as exc:
         return _reservation_error(str(exc), 400)
+    await ctx.triggers.reconcile_fanout(ctx)
     budget = ctx.capacity.snapshot()["context_budget"]
     return JSONResponse({
         "ok": True,
@@ -155,6 +157,7 @@ async def fleet_capacity_reserve(ctx: RouterContext, request: Request) -> JSONRe
         "n_eff": budget["n_eff"],
         "active_reservations": budget["active_reservations"],
         "cooling": budget["cooling"],
+        "fanout_shifts_hermes": budget["fanout_shifts_hermes"],
         "agent_id": agent.agent_id,
         "parallel_group": agent.parallel_group or str(group or ""),
     })
@@ -170,6 +173,7 @@ async def fleet_capacity_release(ctx: RouterContext, request: Request) -> JSONRe
         released = ctx.capacity.reservations.release(group, member)
     except ValueError as exc:
         return _reservation_error(str(exc), 400)
+    await ctx.triggers.reconcile_fanout(ctx)
     budget = ctx.capacity.snapshot()["context_budget"]
     return JSONResponse({
         "ok": True,
@@ -180,6 +184,7 @@ async def fleet_capacity_release(ctx: RouterContext, request: Request) -> JSONRe
         "n_eff": budget["n_eff"],
         "active_reservations": budget["active_reservations"],
         "cooling": budget["cooling"],
+        "fanout_shifts_hermes": budget["fanout_shifts_hermes"],
     })
 
 
@@ -1042,6 +1047,7 @@ async def fleet_mode_set(ctx: RouterContext, request: Request) -> Response:
 
 
 async def fleet_triggers_get(ctx: RouterContext, request: Request) -> JSONResponse:
+    await ctx.triggers.reconcile_fanout(ctx)
     await ctx.triggers.evaluate_idle(ctx)
     return JSONResponse(ctx.triggers.snapshot(ctx))
 

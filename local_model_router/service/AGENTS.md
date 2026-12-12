@@ -122,15 +122,20 @@ point: `__main__.py` (`python -m local_model_router`).
   budget next to running work waits up to 120 seconds and is checked again
   after every finished request, then gets `429 capacity:wait`. Client identity and
   requested role cannot select a lane. `scribe` keeps its dedicated queue.
-  A pinned harness never moves to CPU. `/fleet/status` exposes the queues.
+  A pinned harness never moves to CPU as an admission overflow; the trigger
+  pin is chosen before admission. `/fleet/status` exposes the queues.
   `GET /fleet/capacity` exposes the live snapshot, KV budget, context
   budget, and reason counts (`capacity:parallel`, `capacity:swap`,
   `capacity:cpu_overflow`). `POST /fleet/capacity/reservations` reserves a
   Pi fanout group. `DELETE /fleet/capacity/reservations/{group}/{member}`
   releases one member; expired reservations drop out without a delete.
-  `B(N) = (P - M) / N_eff` with `N_eff = max(active reservations, 1)`.
-  Zero reservations means solo Hermes and `B(1) = P - M`. Scale-down holds
-  the previous `N_eff` for `T_cool = max(2 * POLL_INTERVAL_S, 30s)`.
+  `B(N) = (P - M) / N_eff`. `N_eff` is 1 when no fanout reservation is
+  active, so solo Hermes receives `P - M`. While reservations are active
+  and Hermes is on the CPU standby slot, `N_eff` counts Pi members only.
+  Scale-down of that Pi count still waits `T_cool = max(2 * POLL_INTERVAL_S, 30s)`.
+  If the CPU shift did not land and Hermes is still on the GPU, `N_eff` is
+  the Pi count plus one. `context_budget.fanout_shifts_hermes` is true only
+  while that hold has the Hermes pin on the CPU slot.
   `x-parallel-group` is read next to `x-agent-id`. `sleep_idle_seconds` is
   off unless it is greater than `active_window_seconds` (900). The GPU hot
   path stays `-np 3`, `--kv-unified`, and `--cache-idle-slots`.
@@ -218,6 +223,13 @@ point: `__main__.py` (`python -m local_model_router`).
   the hot-swapped GPU slot (`slot_chat`). Agent Zero inference automatically
   shifts `hermes/default` to `utility_cpu` (with in-flight request counting and
   bounded idle-TTL restore) without persisting transient pins to disk.
+  An active Pi fanout reservation is the same kind of hold (`pi_fanout`):
+  Hermes moves to `utility_cpu` when the CPU slot is healthy, and the pin
+  stays there until the reservation count has been zero for `T_cool`.
+  In-flight Hermes requests finish on the slot they already selected. A
+  prompt that does not fit the CPU window is rejected with
+  `cpu_context_exceeded`; a completion limit that does not fit is capped.
+  The prompt is not trimmed. Pi stays on `slot_chat`.
   The restore may pin a GPU profile name (`local`), so `publish_hermes_gpu`
   publishes `hermes_gpu_profile` and `/slots` rows carry the loaded profile.
 - Default posture stays: no Docker socket, no container lifecycle.

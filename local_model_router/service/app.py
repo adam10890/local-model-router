@@ -314,6 +314,13 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
+        async def _reconcile_fanout() -> None:
+            try:
+                await ctx.triggers.reconcile_fanout(ctx)
+            except Exception as exc:
+                logger.warning("fanout pin reconcile failed (%s)", type(exc).__name__)
+
+        capacity.after_poll = _reconcile_fanout
         capacity_task = asyncio.create_task(capacity.run())
         swarm_sweep = None
         if swarm_policy.enabled:

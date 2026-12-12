@@ -23,3 +23,8 @@ triggers:
   # - agent_zero: pre-shifts Hermes -> CPU, pins Agent Zero (chat + utility) -> slot_chat
   # - studio:     holds Hermes -> CPU while Studio owns the GPU
   # - gaming:     drains and stops slot_chat (frees 100% VRAM), shifts Hermes -> CPU
+  #
+  # An active Pi fanout reservation (POST /fleet/capacity/reservations) is also
+  # a hold: Hermes moves to utility_cpu while members are reserved, and stays
+  # there for T_cool after the last member is gone so the pin does not flap.
+  # Pi itself stays on slot_chat. Disabling triggers above turns this off too.
