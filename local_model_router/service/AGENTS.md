@@ -136,6 +136,15 @@ point: `__main__.py` (`python -m local_model_router`).
   If the CPU shift did not land and Hermes is still on the GPU, `N_eff` is
   the Pi count plus one. `context_budget.fanout_shifts_hermes` is true only
   while that hold has the Hermes pin on the CPU slot.
+  `GET /fleet/live` composes that snapshot with fleet slots, the Hermes and
+  Pi pins, and the executor's job files (the same root as `worker_dispatch`:
+  `WORKER_JOBS_DIR`, else `%LOCALAPPDATA%\hermes\delegated-worker\jobs`).
+  A job with `terminal.json` or `result.json` has ended and is not listed.
+  It does not store job state (ADR-0017). Its `routing.fanout_shifts_hermes`
+  is the capacity flag above. A missing or unreachable source is reported as
+  such, not as zero. Prompt bodies, the `notify` field, and local model
+  directories stay out of the payload. Job and lease parsing lives only in
+  `live_jobs.py`.
   `x-parallel-group` is read next to `x-agent-id`. `sleep_idle_seconds` is
   off unless it is greater than `active_window_seconds` (900). The GPU hot
   path stays `-np 3`, `--kv-unified`, and `--cache-idle-slots`.

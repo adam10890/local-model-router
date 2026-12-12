@@ -1,6 +1,6 @@
 # Hermes leaves the GPU while a Pi fanout holds reservations
 
-Package version `0.24.0`.
+Package version `0.25.0`.
 
 ## Added
 

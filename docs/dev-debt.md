@@ -55,10 +55,71 @@ The rule that makes every agent read and pay this ledger lives in the root
      `stop --job-id <job_id>` returns `terminal: false` and kills nothing.
   3. Close the two `debt D2` commitments in maakav.
 
-### D3. Live Hermes pin during a Pi fanout
+### D3. Autostart after a real Windows reboot
 
-- **Owed by:** the Hermes fanout-hold change (branch
-  `cursor/hermes-fanout-cpu-hold-9ebc`).
+- **Owed by:** PR #67, merged 2026-12-12 by Adam's decision.
+- **Why open:** the launcher was checked by reading it and by a PowerShell
+  parse in CI. No Task Scheduler, no sign-in, and no reboot ran it.
+- **Needs:** the Windows PC that runs Imperium, a reboot, and a sign-in.
+- **Check** (from the Imperium folder, after pulling `main`):
+  1. Run `START.bat`. On the PC where `STOP.bat` had disabled the task, this
+     is the one-time repair. Pass: it says Imperium is running in the
+     background, and `-Action status` shows `"enabled":true` and
+     `"paused":false`.
+  2. Run `STOP.bat` and wait two minutes. Pass: the router stays down, and
+     status shows `"enabled":true` and `"paused":true`.
+  3. Reboot and sign in. Pass: within 5 minutes,
+     `http://127.0.0.1:9000/health` returns `lmm-router-observer`, Hermes on
+     WhatsApp answers with the local model, and status shows
+     `"paused":false`.
+  4. Run `-Action off`, then reboot and sign in. Pass: Imperium does not
+     start. Run `START.bat`. Pass: it starts, and autostart is on again.
+  5. Run `START.bat` twice while Imperium runs. Pass: only one router process
+     and one task instance.
+
+### D4. The Now page against the live fleet
+
+- **Owed by:** PR #68, merged 2026-12-12 by Adam's decision.
+- **Why open:** `GET /fleet/live` and the Now page were checked only with
+  fixture files, fake slots, and the Chromium gate's fixture payload. The
+  session had no running Imperium, llama-server, or Hermes.
+- **Needs:** the Windows PC with Imperium, Hermes, and Pi running, and the
+  dashboard at `http://127.0.0.1:9000/ui#/now`.
+- **Check:**
+  1. With no job running, open the Now page. Pass: Tasks shows no tasks, not
+     "job folder missing". If it says missing, the router and the delegated
+     worker see different job folders (for example, Hermes in WSL); record
+     both paths.
+  2. While D1's fanout runs, watch the page. Pass: both pages are listed with
+     attempt, elapsed time, and a heartbeat age under two minutes, and they
+     leave the page when they end.
+  3. Pass: the Hermes card shows the real pin and placement (GPU on
+     `slot_chat`, or `utility_cpu` while a trigger hold is active). Each
+     llama-server shows its real `-np` slot count, and the pool, `B(N)`, and
+     `N_eff` match `GET /fleet/capacity`.
+  4. Stop llama-server. Pass: that server shows as unreachable, not with zero
+     slots.
+
+### D5. WhatsApp receipt acks end to end
+
+- **Owed by:** PR #69, merged 2026-12-12 by Adam's decision.
+- **Why open:** the plugin was installed and registered on the PC, and its
+  logic was tested against a fake gateway that uses Hermes v0.23.5's
+  signatures. No WhatsApp message was sent through it.
+- **Needs:** the PC's Hermes gateway with the plugin enabled, WhatsApp, and
+  `busy_input_mode: queue`.
+- **Check:**
+  1. Send a DM while Hermes is idle. Pass: "מתחיל לעבוד" arrives first, then
+     the answer, with no tool-step messages.
+  2. While it works, send two messages less than a second apart. Pass: one
+     "נוסף לרשימת המשימות", and both are handled after the current task.
+  3. Send `/status`. Pass: no receipt.
+  4. Pass: `logs/agent.log` has no `whatsapp-receipt-acks: skipped` warning.
+     That warning means a private gateway API changed.
+
+### D6. Live Hermes pin during a Pi fanout
+
+- **Owed by:** PR #70, merged 2026-12-12 by Adam's decision.
 - **Why open:** the pin move, the CPU context cap, and the restore after
   `T_cool` were verified with hermetic fakes. This session has no Windows
   workstation, no live llama.cpp slots, and no WhatsApp Hermes.
@@ -76,6 +137,11 @@ The rule that makes every agent read and pay this ledger lives in the root
      completes on port 8089. Pi stays on the GPU slot.
   3. After the fanout releases and `T_cool` elapses, Hermes is back on the
      GPU slot and a turn completes there with the full solo window.
+  4. During the fanout, send Hermes a long WhatsApp turn (a long thread or a
+     large pasted text). Pass: either it completes on port 8089, or Hermes
+     reports `cpu_context_exceeded` plainly. A silent failure fails.
+  5. Pass: the Now page says Hermes moved to the CPU for the fanout while it
+     runs, and the change is gone after `T_cool`.
 
 ## Paid
 

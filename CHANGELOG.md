@@ -15,7 +15,16 @@ All notable changes to this project are documented here.
   finishes on the slot it already selected. A prompt that does not fit the
   CPU window is rejected with `cpu_context_exceeded`; a completion limit
   that does not fit is capped. `context_budget.fanout_shifts_hermes` reports
-  the live shift. Proposed ADR-0028. Package version `0.24.0`.
+  the live shift. Proposed ADR-0028. The dashboard's Now page shows
+  the shift. Package version `0.25.0`.
+- Hermes plugin `whatsapp-receipt-acks`: a short WhatsApp receipt when Hermes
+  starts a task, and another when a message is queued behind a running task.
+  Tool steps stay hidden. Package version `0.24.1`.
+- A live **Now** page in the dashboard and `GET /fleet/live` show running
+  Pi and launch jobs, llama-server slots and reservations, and where Hermes
+  and the Pi workers are pinned. Missing sources show as unavailable, not as
+  zero. Jobs are read from the delegated worker's own folder. Package
+  version `0.24.0`.
 - Fanout workers keep a 120-second lease (owner pid, heartbeat, attempt) that
   the dispatcher refreshes. A dead owner or an expired heartbeat releases the
   reservation. Pi fanout and Pi launch use `pi --mode rpc`, so `stop` can
@@ -98,6 +107,13 @@ All notable changes to this project are documented here.
     to `b12359` after live RTX 4090 verification with existing server flags locked.
 
 ### Fixed
+
+- Imperium starts again after a Windows reboot. `STOP.bat` used to disable the
+  `Imperium_Router` autostart task for good; it now pauses it for the session,
+  and the next sign-in, boot, or `START.bat` starts Imperium. `START.bat`
+  turns autostart back on, `-Action off` is the only persistent off, and the
+  launcher `scripts/imperium_autostart.ps1` is now in the repository and the
+  Windows bundle. Package version `0.23.1`.
 
 - Capacity admission books realistic request sizes. A request without an output
   limit was booked as 256 output tokens even when the router forwards a default

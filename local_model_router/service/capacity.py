@@ -378,6 +378,7 @@ class SlotObservation:
     supports_tools: bool = False
     supports_json: bool = False
     error: Optional[str] = None
+    parallel: Optional[list] = None
 
 
 def _integral(value: Any, *, minimum: int) -> Optional[int]:
@@ -442,15 +443,21 @@ def _row_decoding(row: Mapping[str, Any]) -> bool:
     )
 
 
-def parse_slot_census(payload: Any) -> Optional[dict[str, int]]:
-    """Count active and decoding slots. Prompt text is ignored."""
+def _census_rows(payload: Any) -> Optional[list[Any]]:
     if isinstance(payload, dict):
         rows = payload.get("slots")
         if not isinstance(rows, list):
             return None
-    elif isinstance(payload, list):
-        rows = payload
-    else:
+        return rows
+    if isinstance(payload, list):
+        return payload
+    return None
+
+
+def parse_slot_census(payload: Any) -> Optional[dict[str, int]]:
+    """Count active and decoding slots. Prompt text is ignored."""
+    rows = _census_rows(payload)
+    if rows is None:
         return None
     active = 0
     decoding = 0
@@ -462,6 +469,28 @@ def parse_slot_census(payload: Any) -> Optional[dict[str, int]]:
         if _row_decoding(row):
             decoding += 1
     return {"active": active, "decoding": decoding}
+
+
+def parse_parallel_slots(payload: Any) -> Optional[list[dict[str, Any]]]:
+    """Busy flags per llama-server slot index. Prompt text is dropped."""
+    rows = _census_rows(payload)
+    if rows is None:
+        return None
+    parsed: list[dict[str, Any]] = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        slot_index = row.get("id", index)
+        if isinstance(slot_index, bool) or not isinstance(slot_index, int):
+            slot_index = index
+        parsed.append(
+            {
+                "index": slot_index,
+                "processing": _row_active(row),
+                "decoding": _row_decoding(row),
+            }
+        )
+    return parsed
 
 
 def vram_alarms(gpus: Any) -> list[str]:
@@ -916,6 +945,16 @@ class CapacityMonitor:
                 "is_sleeping": obs.is_sleeping,
                 "error": obs.error,
             }
+            if obs.parallel is not None:
+                slots[slot_id]["parallel"] = [
+                    {
+                        "index": row.get("index"),
+                        "processing": row.get("processing") is True,
+                        "decoding": row.get("decoding") is True,
+                    }
+                    for row in obs.parallel
+                    if isinstance(row, dict)
+                ]
         pool = self._primary_pool()
         active, n_eff, cooling = self.reservations.census()
         if self.hermes_shares_gpu and active > 0:
@@ -1043,6 +1082,7 @@ class CapacityMonitor:
             return
         parsed = parse_props(props_payload)
         census = parse_slot_census(census_payload)
+        parallel = parse_parallel_slots(census_payload)
         if parsed is None and census is None:
             obs.reachable = False
             obs.error = "malformed"
@@ -1060,6 +1100,7 @@ class CapacityMonitor:
         if census is not None:
             obs.active = census["active"]
             obs.decoding = census["decoding"]
+        obs.parallel = parallel
         self._obs[slot_id] = obs
         if obs.total_slots is not None and obs.role != "scribe":
             queue = self.slot_queues.queue_for(slot_id)

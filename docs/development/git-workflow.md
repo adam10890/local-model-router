@@ -85,7 +85,6 @@ Herdr planning entry refreshed on 2026-11-08; the historical `main` row below is
 | --- | --- | --- |
 | `main` | active trunk | Branch new work from here. Beta gate Phases 0–5 merged (`3b3b006`…`7708717`). Evidence: `docs/1.0-beta-evidence.md`. |
 | ready/hermes-chat-during-studio | Verified Stage 2 observation candidate, 2026-11-29 | Review before merge. Publication, port 9000, the shared GPU, and deployment stay separate. Plan: [foreground compute](../foreground-compute-work-plan.md). |
-| cursor/hermes-fanout-cpu-hold-9ebc | Parallel, owned by this agent, 2026-12-12 | Open beside `cursor/live-now-dashboard-9c2c` and `claude/optimistic-shannon-nn2cdd`, which belong to Adam's Claude. Do not push those branches. |
 
 Add an inventory row only when a parallel or long-lived branch is explicitly
 approved. Remove the row when the branch is merged and deleted; do not retain
