@@ -16,12 +16,13 @@ Imperium מחזיק מכונת מצבים דטרמיניסטית בזיכרון 
 | **`a0_uncensored_strong` ↔ `balanced`** (החלפה חמה של סוכן אפס) | `POST /fleet/mode` | • ב-`a0_uncensored_strong`: מעביר את `hermes` ל-`utility_cpu`, מצמיד את `agent_zero` (`chat` + `utility` + `uncensored_strong`) ל-`slot_chat`, ומחליף חם ב-GPU לפרופיל הלא-מצונזר.<br>• ב-`balanced`: מחליף חם חזרה ל-`local`, ומשאיר את Hermes על ה-CPU עד לאימות בריאות המודל המיושר. | • **כישלון טעינה באמצע ההחלפה החמה:** Hermes ממשיך לעבוד רציף על `utility_cpu` ולא נתקע מול סלוט GPU מת או לא-מצונזר.<br>• מוגן בנעילת `mode_lock` נגד לחיצות כפולות. |
 | **`studio_lease_start` / `end`** (רינדור מדיה ב-Studio) | `POST /fleet/slots/slot_chat/stop` עם `reason="studio_lease"` וטעינה חוזרת בסיום | כשמופעל `studio_lease_hermes_cpu: true`: בזמן ש-Studio מחזיק Lease על ה-GPU, `hermes` עובר אוטומטית ל-`utility_cpu`, וחוזר ל-GPU בסיום הרינדור. | אם גם סוכן אפס עדיין פעיל בסיום הרינדור, החזקת `agent_zero_active` נשמרת בעדיפות ו-Hermes נשאר על ה-CPU עד שסוכן אפס מסיים. |
 | **`gaming` activate / deactivate** (משחק / שחרור מלא של ה-GPU) | `POST /fleet/triggers/event` עם `{"event": "harness_activate", "harness": "gaming"}` | מנקז בקשות פתוחות ועוצר את `slot_chat` (לפינוי מלא של ה-VRAM), מדליק/משאיר את `utility_cpu` ב-RAM ומעביר את `hermes` ל-CPU. ב-`harness_deactivate` מדליק מחדש את `slot_chat` ומחזיר את הריתמות ל-GPU. | הפסקה מבוקרת של תהליך `llama-server` שבבעלות Imperium בלבד; הפעלה כפולה היא אידמפוטנטית. |
+| **`pi_fanout`** (הזמנת הקשר של Pi) | `POST /fleet/capacity/reservations` כל עוד יש חברים חיים, ושחרור ב-`DELETE` או בפקיעת TTL | מעביר את `hermes/default` אל `utility_cpu` מיד כשההזמנה הראשונה נכנסת. Pi נשאר על `slot_chat`. אחרי שהחבר האחרון נעלם ההחזקה נשארת `T_cool` ואז Hermes חוזר ל-GPU עם `P - M`. | בקשה של Hermes שכבר התחילה מסיימת על הסלוט שבחרה. פרומפט שלא נכנס לחלון ה-CPU נדחה ב-`cpu_context_exceeded`; מגבלת השלמה גדולה מדי נחתכת. אם `utility_cpu` לא בריא, Hermes נשאר על ה-GPU ו-`N_eff` סופר גם אותו. |
 
 ---
 
 ## 2. נקודות קצה לבקרה ותצפית
 
-- **`GET /fleet/triggers`** — מציג את המצב החי: החזקות פעילות (`active_holds`), מספר בקשות פעילות של סוכן אפס, זמן נותר עד חזרת Hermes ל-GPU, הצמדות נוכחיות (`hermes_pin`, `agent_zero_pins`), ויומן 32 המעברים האחרונים עם `reason_code`.
+- **`GET /fleet/triggers`** — מציג את המצב החי: החזקות פעילות (`active_holds`, כולל `pi_fanout`), האם Hermes באמת על ה-CPU בגלל fanout (`fanout_shifts_hermes`), מספר בקשות פעילות של סוכן אפס, זמן נותר עד חזרת Hermes ל-GPU, הצמדות נוכחיות (`hermes_pin`, `agent_zero_pins`), ויומן 32 המעברים האחרונים עם `reason_code`. אותו דגל יושב גם ב-`GET /fleet/capacity` תחת `context_budget.fanout_shifts_hermes`.
 - **`POST /fleet/triggers/event`** (מוגן ב-`A0_LMM_ROUTER_ENABLE_FLEET_CONTROL=1` ובמפתח API כשמוגדר):
   - הפעלה יזומה של ריתמה לפני שליחת הטוקן הראשון (למשל בעליית קונטיינר סוכן אפס או פתיחת משחק):
     ```json

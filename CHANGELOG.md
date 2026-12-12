@@ -6,6 +6,17 @@ All notable changes to this project are documented here.
 
 ### Added
 
+- While a Pi fanout holds capacity reservations, Hermes (`hermes/default`)
+  moves to `utility_cpu` through the existing trigger hold, and returns to
+  the GPU slot after the last reservation has been gone for `T_cool`. Pi
+  keeps the GPU. `N_eff` counts Pi members only once that shift has landed;
+  if Hermes is still on the GPU, it counts as one extra seat. Solo Hermes,
+  with no reservations, still receives `P - M`. An in-flight Hermes reply
+  finishes on the slot it already selected. A prompt that does not fit the
+  CPU window is rejected with `cpu_context_exceeded`; a completion limit
+  that does not fit is capped. `context_budget.fanout_shifts_hermes` reports
+  the live shift. Proposed ADR-0028. The dashboard's Now page shows
+  the shift. Package version `0.25.0`.
 - Hermes plugin `whatsapp-receipt-acks`: a short WhatsApp receipt when Hermes
   starts a task, and another when a message is queued behind a running task.
   Tool steps stay hidden. Package version `0.24.1`.

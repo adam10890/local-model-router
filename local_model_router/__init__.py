@@ -1,3 +1,3 @@
 """local-model-router: local-first model gateway."""
 
-__version__ = "0.24.1"
+__version__ = "0.25.0"

@@ -262,6 +262,24 @@ def _context_for_pinned_model(model: str, slots: list[Dict[str, Any]]) -> Option
     return None
 
 
+def slot_context_tokens(ctx: "RouterContext", slot_id: str) -> Optional[int]:
+    """The window a request on this slot must fit: measured ``n_ctx``, else config."""
+    capacity = getattr(ctx, "capacity", None)
+    if capacity is not None:
+        limit = capacity.slot_context_limit(slot_id)
+        if limit:
+            return int(limit)
+    for slot in ctx.observer.get_slots():
+        if str(slot.get("id") or "") != slot_id:
+            continue
+        try:
+            value = int(slot.get("context_size") or 0)
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+    return None
+
+
 def _pin_model_allowed(model: str, slots: list, upstream_list: list, extra_ids: Optional[set[str]] = None) -> bool:
     """Accept configured slot models, serving upstream targets, or live aliases."""
     target = str(model or "").strip()

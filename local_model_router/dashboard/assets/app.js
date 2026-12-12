@@ -539,7 +539,7 @@
     const routing = payload.routing || {};
     const fixture = payload.fixture === true ? `<div class="status-banner warning" data-fixture="true">${I("info")}<div><strong>${t("liveFixture")}</strong></div></div>` : "";
     const stale = state.liveError ? `<div class="status-banner warning">${I("warning-circle")}<div><strong>${t("liveStaleReading")}</strong><div class="muted">${esc(state.liveError)}</div></div></div>` : "";
-    const routingText = hermes.placement === "cpu_utility" ? t("liveHermesOnCpu") : t("liveFanoutGap");
+    const routingText = routing.fanout_shifts_hermes === true ? t("liveFanoutShift") : hermes.placement === "cpu_utility" ? t("liveHermesOnCpu") : t("liveHermesStays");
     const holds = Array.isArray(routing.holds) && routing.holds.length ? ` ${t("liveHolds")}: ${routing.holds.join(", ")}` : "";
     const reserveNote = reservations === null || reservations === undefined
       ? `<p class="muted">${t("liveSourceDown")}</p>`

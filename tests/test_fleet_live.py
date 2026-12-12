@@ -195,7 +195,7 @@ def test_live_view_reports_tasks_budget_and_hermes_pin(tmp_path, monkeypatch):
         assert "hidden-model-dir" not in encoded
         assert "do-not-keep" not in encoded
         assert body["routing"]["fanout_shifts_hermes"] is False
-        assert body["routing"]["reason_code"] == "fanout_does_not_shift_hermes"
+        assert body["routing"]["reason_code"] == "hermes_not_shifted"
         hermes = body["models"]["hermes"]
         assert hermes["placement"] == "gpu"
         assert hermes["pin"] == "slot_chat"
@@ -313,3 +313,14 @@ def test_live_requires_the_bearer_when_configured(tmp_path, monkeypatch):
             "/fleet/live", headers={"Authorization": "Bearer local-secret"}
         )
         assert allowed.status_code == 200
+
+
+def test_routing_reads_the_capacity_fanout_flag():
+    from local_model_router.service import live_view
+
+    for flag, code in ((True, "hermes_shifted_to_cpu_for_pi_fanout"), (False, "hermes_not_shifted")):
+        budget = live_view._budget({"fanout_shifts_hermes": flag}, {})
+        routing = live_view._routing(object(), {"placement": "cpu_utility"}, {"budget": budget})
+        assert routing["fanout_shifts_hermes"] is flag
+        assert routing["reason_code"] == code
+    assert live_view._budget(None, None)["fanout_shifts_hermes"] is None

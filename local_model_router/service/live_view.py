@@ -325,6 +325,7 @@ def _budget(
             "n_eff": None,
             "active_reservations": None,
             "cooling": None,
+            "fanout_shifts_hermes": None,
             "kv_used_tokens": None,
         }
     numbers = kv is not None
@@ -336,6 +337,9 @@ def _budget(
         "n_eff": _num(raw.get("n_eff")),
         "active_reservations": _num(raw.get("active_reservations")),
         "cooling": raw.get("cooling") if isinstance(raw.get("cooling"), bool) else None,
+        "fanout_shifts_hermes": raw.get("fanout_shifts_hermes")
+        if isinstance(raw.get("fanout_shifts_hermes"), bool)
+        else None,
         "kv_used_tokens": _num(kv.get("used_tokens")) if kv is not None else None,
     }
 
@@ -473,9 +477,12 @@ def _routing(
     ctx: Any, hermes: dict[str, Any], allocation: dict[str, Any]
 ) -> dict[str, Any]:
     reservations = allocation.get("reservations")
+    budget = allocation.get("budget") if isinstance(allocation.get("budget"), dict) else {}
+    # The capacity flag is true only while the pi_fanout hold has Hermes on the CPU slot.
+    shifted = budget.get("fanout_shifts_hermes") is True
     return {
-        "fanout_shifts_hermes": False,
-        "reason_code": "fanout_does_not_shift_hermes",
+        "fanout_shifts_hermes": shifted,
+        "reason_code": "hermes_shifted_to_cpu_for_pi_fanout" if shifted else "hermes_not_shifted",
         "hermes_placement": hermes.get("placement"),
         "holds": _holds(ctx),
         "active_reservations": None

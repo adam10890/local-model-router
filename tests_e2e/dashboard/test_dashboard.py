@@ -665,7 +665,7 @@ def test_live_now_renders_fixture_data_on_desktop_and_mobile(dashboard):
                     }
                 ],
             },
-            "routing": {"hermes_placement": "gpu", "holds": []},
+            "routing": {"hermes_placement": "cpu_utility", "fanout_shifts_hermes": True, "holds": ["pi_fanout"]},
         },
     )
     dashboard.goto("#/now")
@@ -676,7 +676,7 @@ def test_live_now_renders_fixture_data_on_desktop_and_mobile(dashboard):
     assert "32768" in page.locator("#main").inner_text()
     assert "Caller unknown" in page.locator("#main").inner_text()
     assert "This server did not answer." in page.locator("#main").inner_text()
-    assert "A Pi fanout does not move Hermes" in page.locator("#main").inner_text()
+    assert "A Pi fanout moved Hermes to the CPU model" in page.locator("#main").inner_text()
     shots = Path("output/playwright/dashboard")
     shots.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=str(shots / "live-now-desktop.png"), full_page=True)

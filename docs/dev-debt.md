@@ -117,6 +117,32 @@ The rule that makes every agent read and pay this ledger lives in the root
   4. Pass: `logs/agent.log` has no `whatsapp-receipt-acks: skipped` warning.
      That warning means a private gateway API changed.
 
+### D6. Live Hermes pin during a Pi fanout
+
+- **Owed by:** PR #70, merged 2026-12-12 by Adam's decision.
+- **Why open:** the pin move, the CPU context cap, and the restore after
+  `T_cool` were verified with hermetic fakes. This session has no Windows
+  workstation, no live llama.cpp slots, and no WhatsApp Hermes.
+- **Needs:** the operator machine, Imperium with `slot_chat` and `utility_cpu`
+  (port 8089) up, and the Hermes gateway pointed at
+  `/harnesses/hermes/v1`.
+- **Check:**
+  1. With no fanout, `GET /fleet/triggers` shows `hermes_pin` on the GPU slot
+     and `GET /fleet/capacity` shows `context_budget.budget_tokens` equal to
+     `P - M`. A Hermes turn completes on that GPU slot.
+  2. Start a real Pi fanout. Pass: `active_holds` contains `pi_fanout`,
+     `fanout_shifts_hermes` is true, `hermes_pin` is `utility_cpu`, and
+     `GET /harnesses/hermes/v1/models` reports the CPU window. A Hermes turn
+     started before the reserve still completes. The next Hermes turn
+     completes on port 8089. Pi stays on the GPU slot.
+  3. After the fanout releases and `T_cool` elapses, Hermes is back on the
+     GPU slot and a turn completes there with the full solo window.
+  4. During the fanout, send Hermes a long WhatsApp turn (a long thread or a
+     large pasted text). Pass: either it completes on port 8089, or Hermes
+     reports `cpu_context_exceeded` plainly. A silent failure fails.
+  5. Pass: the Now page says Hermes moved to the CPU for the fanout while it
+     runs, and the change is gone after `T_cool`.
+
 ## Paid
 
 None yet.

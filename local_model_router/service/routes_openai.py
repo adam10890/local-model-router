@@ -34,6 +34,7 @@ from .context import (
     _disclosure_text,
     _estimate_prompt_tokens,
     _forward_model_for,
+    slot_context_tokens,
     _forward_payload,
     _intent_from_chat_body,
     _openai_error,
@@ -90,6 +91,47 @@ def _output_estimate(
         room = context_budget(view.pool_tokens, view.n_eff) - prompt
         estimate = max(MIN_OUTPUT_ESTIMATE, min(estimate, room))
     return estimate
+
+
+def _cap_cpu_context(
+    ctx: RouterContext,
+    body: Dict[str, Any],
+    slot_id: Optional[str],
+    state: Dict[str, bool],
+) -> Optional[JSONResponse]:
+    """Fit a Hermes turn to the CPU model.
+
+    A prompt that does not fit is rejected. The prompt text is not trimmed.
+    A completion limit that would overflow the remaining window is capped.
+    An omitted limit is left to the slot, which stops at its own window.
+    """
+    if not slot_id or slot_id != ctx.triggers.policy.cpu_standby_slot:
+        return None
+    limit = slot_context_tokens(ctx, slot_id)
+    if limit is None or limit <= 0:
+        return None
+    prompt = _estimate_prompt_tokens(body)
+    if prompt >= limit:
+        return _openai_error(
+            f"prompt is about {prompt} tokens and the CPU model window is {limit}",
+            "cpu_context_exceeded",
+            400,
+            param="messages",
+            extra={"context_limit": limit, "estimated_prompt_tokens": prompt},
+        )
+    room = limit - prompt
+    for key in ("max_tokens", "max_completion_tokens"):
+        raw = body.get(key)
+        if raw is None:
+            continue
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > room:
+            body[key] = room
+            state["capped"] = True
+    return None
 
 
 def _other_gpu_profile(ctx: RouterContext, model: str) -> bool:
@@ -896,6 +938,7 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
     dedicated = getattr(request.state, "harness_connection", None)
     hermes_request = bool(dedicated and dedicated.get("harness_id") == "hermes")
     if hermes_request:
+        await ctx.triggers.reconcile_fanout(ctx)
         await ctx.triggers.evaluate_idle(ctx)
         try:
             refreshed = ctx.harness_profiles.resolve("hermes", dedicated["connection"])
@@ -971,6 +1014,7 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
     finished = False
     route_reason_codes: list[str] = []
     swap_wait_state = {"ms": 0, "resolved": False}
+    cpu_context_state = {"capped": False}
 
     def fleet_headers(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         current = acquired_queue.snapshot() if acquired_queue is not None else {"queued": 0}
@@ -994,6 +1038,8 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
         holds = ctx.triggers.active_holds(ctx)
         if holds:
             headers["x-a0-router-trigger-holds"] = ",".join(holds)
+        if cpu_context_state["capped"]:
+            headers["x-a0-router-cpu-context-capped"] = "1"
         if extra:
             headers.update(extra)
         return headers
@@ -1310,6 +1356,18 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                     app_id=app_id,
                     requested_model=requested_model,
                 )
+
+    if hermes_request:
+        denied = _cap_cpu_context(ctx, body, pinned_slot_id, cpu_context_state)
+        if denied is not None:
+            await finish(
+                "rejected",
+                error_code="cpu_context_exceeded",
+                model=effective_model,
+                cache_status="BYPASS",
+            )
+            denied.headers.update(fleet_headers())
+            return denied
 
     slots = ctx.observer.get_slots()
     upstream_match = match_upstream_model(effective_model, ctx.upstreams)
