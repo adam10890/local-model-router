@@ -203,6 +203,7 @@ Every Codex, Claude Code, or human handoff should include:
 - commits created or intentionally left uncommitted
 - verification commands and results
 - unresolved risks, skipped checks, or manual smoke tests
+- development debt paid, still open, or added ([`../dev-debt.md`](../dev-debt.md))
 
 Agents must not silently overwrite each other's work. If the working tree is
 dirty and the changes are not yours, stop and ask before switching branches,

@@ -67,6 +67,9 @@ Durable documentation for operators, contributors, and coding agents.
   process.
 - `testing.md` owns the pre-code, implementation, and pre-handoff verification
   checklist for coding agents (`תכנן רחב, ממש צר`).
+- `dev-debt.md` owns the ledger of checks that merged changes still owe
+  (`D<n>` entries, Open and Paid). The rule that every agent reads and pays it
+  lives in the root `AGENTS.md`.
 - `compute-triggers.md` owns the deterministic GPU/CPU harness trigger table,
   edge-case guarantees, and `/fleet/triggers` operator commands backed by
   `conf/triggers.yaml` and `local_model_router/service/harness_triggers.py`.

@@ -6,8 +6,12 @@ State lives in <PERSONAL_DASHBOARD_DATA_DIR>/fake_maakav.json. Each call prints 
 import json
 import os
 import sys
+import time
 import uuid
 from pathlib import Path
+
+# A slow tracker shows whether status reports an ending before maakav has it.
+time.sleep(float(os.environ.get("FAKE_MAAKAV_DELAY") or 0))
 
 
 def load_state(path):

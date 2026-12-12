@@ -91,7 +91,8 @@ Do not introduce Agent Zero imports or assumptions into this codebase.
   the FIFO queue in `docs/future-improvements.md`, which is the only queue; an
   idea that advances one already queued is folded into that entry.
 - Agent handoffs between Codex, Claude Code, or humans must name the current
-  branch, changed files, verification commands, and unresolved risks.
+  branch, changed files, verification commands, unresolved risks, and the
+  development debt paid, still open, or added.
 - Phase roadmap: (1) ✅ `GET /v1/models` + model aliases; (2) ✅ upstream
   adapters (`conf/upstreams.yaml`, `<name>/<model>` namespacing); (3) ✅ app
   profiles (`conf/apps.yaml`); (4) ✅ standalone dashboard at `/ui`;
@@ -131,6 +132,23 @@ Do not introduce Agent Zero imports or assumptions into this codebase.
 - Renaming modules toward a layered layout (`api/`, `routing/`, `backends/`,
   `telemetry/`) is allowed once tests cover the seam being moved — never as a
   big-bang rewrite.
+
+## Development debt (binding)
+
+`docs/dev-debt.md` lists checks that merged changes still owe. This applies to
+every agent and every task:
+
+- At the start of a task, read the Open entries in `docs/dev-debt.md`.
+- Before you open or update a PR, run every Open entry your environment can
+  run. A pass moves the entry to Paid with the date, your commit, and what you
+  saw. A failure is a bug: fix it in that PR or report it, and keep the entry
+  open with what you saw.
+- An entry your environment cannot run stays Open. Name it and the reason in
+  the PR's "Development debt" section. Never mark an entry paid without
+  running it.
+- If a change is merged, or handed off for merge, with a check that could not
+  run, add an entry first: what to run, where it can run, and what counts as a
+  pass.
 
 ## Verification
 
