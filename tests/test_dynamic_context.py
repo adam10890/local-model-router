@@ -641,13 +641,17 @@ def test_fanout_release_waits_out_a_late_refresh(tmp_path, monkeypatch):
     def release(group, member):
         order.append("release")
 
+    def spawn(*_args):
+        time.sleep(0.2)
+        return 0, "ok"
+
     worker_dispatch.run_fanout(
         "race",
         ["a"],
         jobs_root=tmp_path / "jobs",
         reserve=reserve,
         release=release,
-        spawn=lambda *_args: (0, "ok"),
+        spawn=spawn,
         refresh_s=0.05,
         capacity=lambda: worker_dispatch.admitting_snapshot(),
     )

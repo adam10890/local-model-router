@@ -1072,6 +1072,10 @@ def run_fanout(
                     except Exception:
                         continue
 
+        if interval and interval > 0:
+            refresher = threading.Thread(target=_refresh, daemon=True)
+            refresher.start()
+
         sys_text = (
             Path(sys_file).read_text(encoding="utf-8")
             if sys_file
@@ -1150,9 +1154,6 @@ def run_fanout(
                     "cwd": str(agent_dir),
                 }
             )
-        if interval and interval > 0:
-            refresher = threading.Thread(target=_refresh, daemon=True)
-            refresher.start()
 
         def _run_one(job):
             code, output, status, attempt = 1, "", "failed", 1
