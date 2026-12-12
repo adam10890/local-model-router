@@ -7,6 +7,10 @@ Hermes plugin that sends two short receipt messages on WhatsApp, without bringin
 
 It hooks `pre_gateway_dispatch`, which runs once per inbound message, including messages that arrive mid-task. The hook always returns `None`, so it never changes, drops or delays a message. It only acts on WhatsApp DMs, and it skips slash commands, internal events, and senders that are not authorized (the hook runs before auth).
 
+The queued receipt assumes Hermes queues a message that arrives mid-task
+(`busy_input_mode: queue`). With `interrupt` or `steer`, that message does not
+wait for the current task, and the receipt text is wrong.
+
 ## Install
 
 1. Copy this folder to the Hermes plugins directory:

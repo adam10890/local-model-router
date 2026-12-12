@@ -100,6 +100,23 @@ The rule that makes every agent read and pay this ledger lives in the root
   4. Stop llama-server. Pass: that server shows as unreachable, not with zero
      slots.
 
+### D5. WhatsApp receipt acks end to end
+
+- **Owed by:** PR #69, merged 2026-12-12 by Adam's decision.
+- **Why open:** the plugin was installed and registered on the PC, and its
+  logic was tested against a fake gateway that uses Hermes v0.23.5's
+  signatures. No WhatsApp message was sent through it.
+- **Needs:** the PC's Hermes gateway with the plugin enabled, WhatsApp, and
+  `busy_input_mode: queue`.
+- **Check:**
+  1. Send a DM while Hermes is idle. Pass: "מתחיל לעבוד" arrives first, then
+     the answer, with no tool-step messages.
+  2. While it works, send two messages less than a second apart. Pass: one
+     "נוסף לרשימת המשימות", and both are handled after the current task.
+  3. Send `/status`. Pass: no receipt.
+  4. Pass: `logs/agent.log` has no `whatsapp-receipt-acks: skipped` warning.
+     That warning means a private gateway API changed.
+
 ## Paid
 
 None yet.
