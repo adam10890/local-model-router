@@ -26,17 +26,48 @@ def wall() -> float:
     return time.time()
 
 
-def _is_stale(last_heartbeat, now_s, ttl_s, *, pid=None, alive=None) -> bool:
+def repo_root():
+    """Router checkout. ``IMPERIUM_REPO`` wins, then the dispatcher's own default."""
+    env = os.environ.get("IMPERIUM_REPO", "").strip()
+    if env and (Path(env) / "local_model_router").is_dir():
+        return Path(env)
+    import worker_dispatch
+
+    return Path(worker_dispatch.IMPERIUM_DEFAULT)
+
+
+def _load_rule():
     global _RULE
-    if _RULE is None:
-        repo = Path(__file__).resolve().parents[4]
-        root = str(repo)
+    if _RULE is not None:
+        return _RULE
+    try:
+        from local_model_router.helpers.stale_heartbeat import credit_stall, is_stale
+    except ImportError:
+        root = str(repo_root())
         if root not in sys.path:
             sys.path.insert(0, root)
-        from local_model_router.helpers.stale_heartbeat import is_stale
+        from local_model_router.helpers.stale_heartbeat import credit_stall, is_stale
+    _RULE = (is_stale, credit_stall)
+    return _RULE
 
-        _RULE = is_stale
-    return _RULE(last_heartbeat, now_s, ttl_s, pid=pid, alive=alive)
+
+def _is_stale(last_heartbeat, now_s, ttl_s, *, pid=None, alive=None) -> bool:
+    is_stale, _credit = _load_rule()
+    return is_stale(last_heartbeat, now_s, ttl_s, pid=pid, alive=alive)
+
+
+def _credit_stall(last_heartbeat, now_s, stall_s):
+    _is_stale_fn, credit = _load_rule()
+    return credit(last_heartbeat, now_s, stall_s)
+
+
+def atomic_write(path, text: str) -> None:
+    """Replace ``path`` via a temp file so a reader never sees a half write."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def read_json(path: Path):
@@ -60,9 +91,8 @@ def write_lease(
         "ttl_seconds": int(ttl),
         "released": False,
     }
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
     with _LOCK:
-        Path(path).write_text(json.dumps(payload) + "\n", encoding="utf-8")
+        atomic_write(path, json.dumps(payload) + "\n")
     return payload
 
 
@@ -71,8 +101,7 @@ def touch_lease(path, **fields):
     with _LOCK:
         current = read_json(path) or {}
         current.update(fields)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(current) + "\n", encoding="utf-8")
+        atomic_write(path, json.dumps(current) + "\n")
     return current
 
 
@@ -122,15 +151,13 @@ def emit_terminal(directory, status, *, attempt=1, extra=None) -> bool:
     }
     result_path = directory / "result.json"
     if not result_path.exists():
-        result_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+        atomic_write(result_path, json.dumps(result, ensure_ascii=False))
     manifest_path = directory / "manifest.json"
     manifest = read_json(manifest_path)
     if manifest is not None:
         manifest["state"] = status
         manifest["attempt"] = payload["attempt"]
-        manifest_path.write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        atomic_write(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2))
     return True
 
 
@@ -140,12 +167,13 @@ def existing_result(directory, fallback):
 
 
 def job_state(manifest, result, lease, now_s, alive) -> str:
-    """Honest state. A missing result plus a dead or quiet owner is not ``running``."""
+    """Honest state. A live owner is in flight. A dead owner is not ``running``."""
     if isinstance(lease, dict) and not lease.get("released") and not result:
         pid = lease.get("owner_pid")
         ttl = lease.get("ttl_seconds") or LEASE_TTL_S
         heartbeat = lease.get("heartbeat_at")
-        if _is_stale(
+        owner_up = pid is not None and alive(pid)
+        if not owner_up and _is_stale(
             0 if heartbeat is None else heartbeat, now_s, ttl, pid=pid, alive=alive
         ):
             if pid is not None and not alive(pid):
@@ -170,41 +198,75 @@ def job_state(manifest, result, lease, now_s, alive) -> str:
     return str(declared or "running")
 
 
-def recover_stale_leases(root, *, now_s, release, alive) -> list:
-    """Release reservations whose owner is gone or whose heartbeat has expired."""
+_SCANNED: dict[str, float] = {}
+
+
+def recover_stale_leases(
+    root, *, now_s, release, alive, kill=None, interval_s=30
+) -> list:
+    """Release reservations whose owner is gone.
+
+    A live owner is in flight and is not released. A long gap since the last
+    scan is host sleep: ``credit_stall`` moves that owner's heartbeat forward
+    so the gap is not a missed beat. A dead owner's ``worker_pid`` tree is
+    killed when the job has no terminal yet.
+    """
     root = Path(root)
     released = []
     if not root.is_dir():
         return released
+    key = str(root.resolve())
+    previous = _SCANNED.get(key)
+    _SCANNED[key] = float(now_s)
+    stall = 0.0
+    if previous is not None:
+        gap = float(now_s) - float(previous) - float(interval_s)
+        if gap > float(interval_s):
+            stall = gap
+    if kill is None:
+        from pi_rpc import kill_process_tree
+
+        kill = kill_process_tree
     for path in sorted(root.rglob("lease.json")):
         lease = read_json(path)
         if lease is None or lease.get("released"):
             continue
         pid = lease.get("owner_pid")
         ttl = lease.get("ttl_seconds") or LEASE_TTL_S
-        heartbeat = lease.get("heartbeat_at")
-        if not _is_stale(
-            0 if heartbeat is None else heartbeat, now_s, ttl, pid=pid, alive=alive
-        ):
+        heartbeat = (
+            0 if lease.get("heartbeat_at") is None else lease.get("heartbeat_at")
+        )
+        owner_up = pid is not None and alive(pid)
+        if owner_up:
+            adjusted = _credit_stall(heartbeat, now_s, stall)
+            if stall and adjusted != heartbeat:
+                touch_lease(path, heartbeat_at=adjusted)
+            continue
+        if not _is_stale(heartbeat, now_s, ttl, pid=pid, alive=alive):
             continue
         group, member = lease.get("group"), lease.get("member")
-        gone = pid is not None and not alive(pid)
+        directory = path.parent
+        finished = (directory / "terminal.json").is_file() or (
+            directory / "result.json"
+        ).is_file()
+        worker = lease.get("worker_pid")
+        if worker and not finished:
+            try:
+                kill(worker)
+            except Exception:
+                pass
         if group and member and release is not None:
             try:
                 release(str(group), str(member))
             except Exception:
                 pass
             released.append((str(group), str(member)))
-        directory = path.parent
-        if (
-            not (directory / "terminal.json").is_file()
-            and not (directory / "result.json").is_file()
-        ):
+        if not finished:
             emit_terminal(
                 directory,
-                "dead" if gone else "stale",
+                "dead",
                 attempt=int(lease.get("attempt") or 1),
-                extra={"reason": "owner_dead" if gone else "heartbeat_expired"},
+                extra={"reason": "owner_dead"},
             )
         touch_lease(path, released=True)
     return released

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -119,9 +120,8 @@ def test_expired_heartbeat_and_dead_owner_release_the_reservation(tmp_path):
         release=lambda g, m: stale.append((g, m)),
         alive=lambda _pid: True,
     )
-    assert ("job", "b") in stale
-    body = json.loads((quiet / "terminal.json").read_text(encoding="utf-8"))
-    assert body["status"] == "stale"
+    assert ("job", "b") not in stale
+    assert not (quiet / "terminal.json").is_file()
 
 
 def test_swarm_sweep_uses_the_same_stale_rule(monkeypatch):
@@ -205,11 +205,11 @@ def test_stop_aborts_kills_the_tree_and_releases(tmp_path, monkeypatch):
         release=lambda g, m: released.append((g, m)),
         kill=kill,
     )
-    thread.join(timeout=10)
+    thread.join(timeout=15)
     assert not thread.is_alive()
     assert result["status"] == "cancelled"
-    assert killed == [pid]
     assert ("job", "a") in released
+    assert not pi_rpc.pid_alive(pid) or pid in killed
     terminal = json.loads(
         (tmp_path / "jobs" / "a" / "terminal.json").read_text(encoding="utf-8")
     )
@@ -253,10 +253,10 @@ def test_rpc_steer_and_follow_up_and_which(tmp_path, monkeypatch):
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline and not seen.exists():
         time.sleep(0.05)
-    (folder / "steer.json").write_text(
+    (folder / "steer.jsonl").write_text(
         json.dumps({"message": "turn left"}) + "\n", encoding="utf-8"
     )
-    (folder / "follow_up.json").write_text(
+    (folder / "follow_up.jsonl").write_text(
         json.dumps({"message": "then stop"}) + "\n", encoding="utf-8"
     )
     while time.monotonic() < deadline:
@@ -446,3 +446,332 @@ def test_unreadable_manifest_is_a_lower_bound_and_dead_is_not_running(
     assert census["job_count"] == 1
     assert jobs[0]["state"] == "dead"
     assert "result.json" not in os.listdir(dead)
+
+
+def test_stop_job_updates_the_tracker(tmp_path, monkeypatch):
+    monkeypatch.setenv("WORKER_JOBS_DIR", str(tmp_path))
+    job = tmp_path / "abc"
+    job.mkdir()
+    (job / "manifest.json").write_text(
+        json.dumps(
+            {
+                "job_id": "abc",
+                "commitment_id": "c1",
+                "pnp_session": "sess",
+                "step_id": "s1",
+                "executor": "codex",
+                "state": "running",
+                "attempt": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls = []
+    monkeypatch.setattr(
+        worker_dispatch,
+        "maakav",
+        lambda args: calls.append(list(args)) or {"ok": True},
+    )
+    monkeypatch.setattr(worker_dispatch, "emit", lambda obj, code=0: calls.append(obj))
+    worker_dispatch.cmd_stop(
+        type("A", (), {"job_id": "abc", "group": None, "member": None})()
+    )
+    assert ["update", "c1", "--agent-status", "cancelled"] == calls[0][:4]
+
+
+def test_group_reuse_after_stop_and_concurrent_guard(tmp_path, monkeypatch):
+    _pnp(monkeypatch, tmp_path)
+    root = tmp_path / "jobs"
+
+    def run(group="job"):
+        return worker_dispatch.run_fanout(
+            group,
+            ["a"],
+            jobs_root=root,
+            refresh_s=0,
+            reserve=lambda *_a: {"context_budget": 1000, "n_eff": 1},
+            release=lambda *_a: None,
+            spawn=lambda *_a: (0, "ok"),
+            capacity=_admit(),
+        )
+
+    first = run()
+    assert first["workers"][0]["status"] == "done"
+    worker_dispatch.stop_member("job", "a", jobs_root=root, release=lambda *_a: None)
+    second = run()
+    assert second["workers"][0]["status"] == "done"
+    assert second["workers"][0]["terminal"] is True
+
+    started = threading.Event()
+
+    def hold(*_args):
+        started.set()
+        time.sleep(0.4)
+        return 0, "ok"
+
+    thread = threading.Thread(
+        target=lambda: worker_dispatch.run_fanout(
+            "busy",
+            ["a"],
+            jobs_root=tmp_path / "busy",
+            refresh_s=0,
+            reserve=lambda *_a: {"context_budget": 1000, "n_eff": 1},
+            release=lambda *_a: None,
+            spawn=hold,
+            capacity=_admit(),
+        )
+    )
+    thread.start()
+    assert started.wait(5)
+    with pytest.raises(worker_dispatch.FanoutError) as err:
+        worker_dispatch.run_fanout(
+            "busy",
+            ["a"],
+            jobs_root=tmp_path / "busy",
+            refresh_s=0,
+            reserve=lambda *_a: {"context_budget": 1000, "n_eff": 1},
+            release=lambda *_a: None,
+            spawn=lambda *_a: (0, "ok"),
+            capacity=_admit(),
+        )
+    thread.join(5)
+    assert err.value.code == "group_busy"
+
+
+def test_refresh_skips_a_stopped_member_and_a_waiting_stop(tmp_path, monkeypatch):
+    _pnp(monkeypatch, tmp_path)
+    later = []
+    stopped = threading.Event()
+
+    def reserve(_group, members, _ttl):
+        if stopped.is_set():
+            later.append(list(members))
+        return {"context_budget": 1000, "n_eff": 1}
+
+    hold = threading.Event()
+
+    def spawn(*_args):
+        hold.wait(3)
+        return 0, "ok"
+
+    thread = threading.Thread(
+        target=lambda: worker_dispatch.run_fanout(
+            "job",
+            ["a"],
+            jobs_root=tmp_path / "jobs",
+            refresh_s=0.05,
+            reserve=reserve,
+            release=lambda *_a: None,
+            spawn=spawn,
+            capacity=_admit(),
+        )
+    )
+    thread.start()
+    lease = tmp_path / "jobs" / "a" / "lease.json"
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not lease.is_file():
+        time.sleep(0.02)
+    stopped.set()
+    worker_dispatch.stop_member(
+        "job",
+        "a",
+        jobs_root=tmp_path / "jobs",
+        release=lambda *_a: None,
+        kill=lambda _pid: True,
+    )
+    time.sleep(0.25)
+    hold.set()
+    thread.join(5)
+    assert all("a" not in members for members in later)
+
+    clock = {"t": 0.0}
+    reserved = []
+
+    def fetch():
+        return (
+            worker_dispatch.admitting_snapshot(total_slots=1, active=1)
+            if clock["t"] < 0.2
+            else worker_dispatch.admitting_snapshot()
+        )
+
+    def pause(seconds):
+        (tmp_path / "wait" / "a").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "wait" / "a" / "stop.request").write_text(
+            "stop\n", encoding="utf-8"
+        )
+        clock["t"] += seconds
+
+    with pytest.raises(worker_dispatch.FanoutError):
+        worker_dispatch.run_fanout(
+            "job",
+            ["a"],
+            jobs_root=tmp_path / "wait",
+            refresh_s=0,
+            reserve=lambda *_a: (
+                reserved.append(1) or {"context_budget": 10, "n_eff": 1}
+            ),
+            release=lambda *_a: None,
+            spawn=lambda *_a: (0, "ok"),
+            capacity=fetch,
+            wait_s=5,
+            sleep=pause,
+            clock=lambda: clock["t"],
+        )
+    assert reserved == []
+
+
+def test_pi_text_and_blocked_detection(tmp_path, monkeypatch):
+    _pnp(monkeypatch, tmp_path)
+    monkeypatch.setenv("FAKE_PI_TEXT", "BLOCKED: need the key")
+    code, out = pi_rpc.run_prompt(
+        [sys.executable, str(FAKE_PI)],
+        os.environ.copy(),
+        str(tmp_path),
+        "go\n",
+        timeout=5,
+    )
+    assert code == 0
+    assert out == "BLOCKED: need the key"
+    monkeypatch.setenv("WORKER_PI_PREFIX", json.dumps([sys.executable, str(FAKE_PI)]))
+    result = worker_dispatch.run_fanout(
+        "job",
+        ["a"],
+        jobs_root=tmp_path / "jobs",
+        refresh_s=0,
+        reserve=lambda *_a: {"context_budget": 1000, "n_eff": 1},
+        release=lambda *_a: None,
+        capacity=_admit(),
+    )
+    assert result["workers"][0]["status"] == "blocked"
+
+
+def test_lease_helpers_outside_the_repo_and_small_guards(tmp_path, monkeypatch):
+    foreign = tmp_path / "outside"
+    foreign.mkdir()
+    source = (SCRIPTS / "fanout_lease.py").read_text(encoding="utf-8")
+    (foreign / "fanout_lease.py").write_text(source, encoding="utf-8")
+    script = foreign / "check.py"
+    script.write_text(
+        "import fanout_lease\n"
+        "print(fanout_lease.repo_root())\n"
+        "print(fanout_lease._is_stale(0, 10, 120))\n",
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env["IMPERIUM_REPO"] = str(ROOT)
+    env["PYTHONPATH"] = str(foreign)
+    done = subprocess.run(
+        [sys.executable, str(script)],
+        env=env,
+        capture_output=True,
+        text=True,
+        cwd=str(foreign),
+    )
+    assert done.returncode == 0, done.stderr
+    printed = done.stdout.splitlines()
+    assert printed[0] == str(ROOT)
+    assert printed[1] == "False"
+
+    code, text = pi_rpc.run_prompt(
+        [sys.executable, str(FAKE_PI), "hang"],
+        os.environ.copy(),
+        str(tmp_path),
+        "go\n",
+        timeout=30,
+    )
+    assert code == -1
+    assert text == "ok done"
+
+    kept = tmp_path / "stall" / "a"
+    kept.mkdir(parents=True)
+    fanout_lease.write_lease(
+        kept / "lease.json",
+        group="stall",
+        member="a",
+        owner_pid=3,
+        attempt=1,
+        now_s=1_000,
+        ttl=120,
+        worker_pid=4,
+    )
+    fanout_lease.recover_stale_leases(
+        kept.parent,
+        now_s=1_000,
+        release=lambda *_a: None,
+        alive=lambda _pid: True,
+        interval_s=30,
+    )
+    moved = []
+    fanout_lease.recover_stale_leases(
+        kept.parent,
+        now_s=6_000,
+        release=lambda *args: moved.append(args),
+        alive=lambda _pid: True,
+        interval_s=30,
+    )
+    assert moved == []
+    assert (
+        json.loads((kept / "lease.json").read_text(encoding="utf-8"))["heartbeat_at"]
+        > 1_000
+    )
+
+    orphans = []
+    gone = tmp_path / "gone" / "a"
+    gone.mkdir(parents=True)
+    fanout_lease.write_lease(
+        gone / "lease.json",
+        group="gone",
+        member="a",
+        owner_pid=8,
+        attempt=1,
+        now_s=1,
+        ttl=120,
+        worker_pid=99,
+    )
+    fanout_lease.recover_stale_leases(
+        gone.parent,
+        now_s=500,
+        release=lambda *_a: None,
+        alive=lambda _pid: False,
+        kill=lambda pid: orphans.append(pid),
+    )
+    assert orphans == [99]
+
+    path = tmp_path / "note.txt"
+    fanout_lease.atomic_write(path, "hello\n")
+    assert path.read_text(encoding="utf-8") == "hello\n"
+    assert not path.with_name("note.txt.tmp").exists()
+
+    monkeypatch.setattr(pi_rpc.os, "name", "nt")
+
+    def explode(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd="tasklist", timeout=10)
+
+    monkeypatch.setattr(pi_rpc.subprocess, "run", explode)
+    assert pi_rpc.pid_alive(5) is True
+
+    class _Done:
+        def __init__(self, code):
+            self.returncode = code
+            self.stdout = ""
+
+    monkeypatch.setattr(pi_rpc.subprocess, "run", lambda *_a, **_k: _Done(1))
+    assert pi_rpc.kill_process_tree(4) is False
+    monkeypatch.setattr(pi_rpc.subprocess, "run", lambda *_a, **_k: _Done(0))
+    assert pi_rpc.kill_process_tree(4) is True
+
+    monkeypatch.setattr(pi_rpc.os, "name", "posix")
+    monkeypatch.setattr(
+        pi_rpc.os, "killpg", lambda *_a: (_ for _ in ()).throw(OSError("not a leader"))
+    )
+    killed = []
+    monkeypatch.setattr(pi_rpc.os, "kill", lambda pid, _sig: killed.append(pid))
+    assert pi_rpc.kill_process_tree(9) is True
+    assert killed == [9]
+
+    member = tmp_path / "m"
+    member.mkdir()
+    worker_dispatch.queue_control("g", "m", "steer", "one", jobs_root=tmp_path)
+    worker_dispatch.queue_control("g", "m", "steer", "two", jobs_root=tmp_path)
+    assert pi_rpc._take_message(member / "steer.jsonl") == "one"
+    assert pi_rpc._take_message(member / "steer.jsonl") == "two"

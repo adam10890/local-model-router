@@ -19,7 +19,7 @@ The design is ported from Spynel (https://github.com/agent0ai/spynel), which is 
 
 We will keep fanout execution state on the executor and use one stale-heartbeat rule for both that state and swarm terminals.
 
-1. Each fanout member has a lease file: owner pid, heartbeat time, and attempt. The TTL is 120 seconds. The dispatcher refreshes the lease and re-posts the reservation. On startup and on that same refresh, a scan releases reservations whose owner process is gone or whose heartbeat is older than the TTL. `helpers/stale_heartbeat.py` is that rule. `swarm_gate.py` calls it and no longer has a private expiry comparison.
+1. Each fanout member has a lease file: owner pid, heartbeat time, and attempt. The TTL is 120 seconds. The dispatcher refreshes the lease and re-posts the reservation only for members that are still active. On startup and on that same refresh, a scan releases reservations whose owner process is gone. A live owner is in flight and is kept. A long gap since the previous scan is host sleep: `credit_stall` moves that live heartbeat forward so the gap is not a missed beat. `helpers/stale_heartbeat.py` is that rule. `swarm_gate.py` calls `is_stale` and `credit_stall` instead of keeping a private comparison.
 2. Fanout and a Pi launch drive `pi --mode rpc`. Records are one JSON object per LF. Completion is `agent_settled`. `stop` sends `abort`, then kills the process tree (`taskkill /T /F` on Windows, the process group elsewhere). `steer` and `follow-up` queue a message on the live turn. `pi.cmd` is resolved with `shutil.which`. The child environment stays `pi_worker_env`.
 3. Before `run_fanout` reserves or spawns, it reads `GET /fleet/capacity` and applies `can_admit_parallel`. An asleep model, a missing pool, or a group larger than the server fails immediately with a plain message. A busy slot waits, up to 120 seconds by default, and the message says what is busy.
 4. Each job manifest has an attempt count. The default is one try. `--max-attempts` retries a non-zero exit. `waiting` and `cancelled` are real states. The winner of an exclusive `terminal.json` create is the only terminal event (`done`, `failed`, `blocked`, `cancelled`, `dead`, or `stale`).
@@ -40,3 +40,4 @@ Neutral / follow-up: confirm with `tests/test_fanout_leases.py`, `tests/test_dyn
 | Version | Date | Author | Change |
 |---|---|---|---|
 | 0.1 | 2026-12-12 | agent | Initial proposal |
+| 0.2 | 2026-12-12 | agent | In-flight leases are kept; host sleep uses credit_stall; refresh skips stopped members |

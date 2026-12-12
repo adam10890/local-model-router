@@ -4,8 +4,11 @@
 import json
 import os
 import sys
+import time
 
 HOLD = "hold" in sys.argv
+HANG = "hang" in sys.argv
+TEXT = os.environ.get("FAKE_PI_TEXT", "ok done")
 
 
 def _emit(payload):
@@ -42,6 +45,31 @@ while True:
     kind = msg.get("type")
     reply(msg, kind)
     note(kind, msg.get("message", ""))
+    if kind == "prompt" and HANG:
+        _emit(
+            {
+                "type": "message_update",
+                "assistantMessageEvent": {"type": "text_delta", "delta": TEXT},
+            }
+        )
+        _emit({"type": "agent_settled"})
+        time.sleep(30)
+        break
     if kind == "abort" or (kind == "prompt" and not HOLD):
+        _emit(
+            {
+                "type": "message_update",
+                "assistantMessageEvent": {"type": "text_delta", "delta": TEXT},
+            }
+        )
+        _emit(
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": TEXT}],
+                },
+            }
+        )
         _emit({"type": "agent_settled"})
         break

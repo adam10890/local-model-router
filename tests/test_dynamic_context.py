@@ -47,6 +47,7 @@ FAKE_PNP = (
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+import pi_rpc  # noqa: E402
 import worker_dispatch  # noqa: E402
 
 POOL = 1_048_576
@@ -565,7 +566,7 @@ def test_fanout_pages_overlap_and_secrets_stay_on_local_pi(tmp_path, monkeypatch
     assert "route:pi_local_only" in secret["workers"][0]["reason_codes"]
 
 
-def test_default_spawn_resolves_pi_cmd(monkeypatch, tmp_path):
+def test_pi_session_resolves_pi_cmd(monkeypatch, tmp_path):
     resolved = tmp_path / "pi.cmd"
     seen = {}
 
@@ -573,24 +574,25 @@ def test_default_spawn_resolves_pi_cmd(monkeypatch, tmp_path):
         seen["which"] = cmd
         return str(resolved)
 
-    def fake_run(argv, **_kwargs):
+    def fake_popen(argv, **_kwargs):
         seen["argv"] = list(argv)
 
         class _Proc:
-            returncode = 0
-            stdout = b"ok"
-            stderr = b""
+            pid = 1
+            stdin = None
+            stdout = None
+            stderr = None
+
+            def poll(self):
+                return 0
 
         return _Proc()
 
-    monkeypatch.setattr(worker_dispatch.shutil, "which", fake_which)
-    monkeypatch.setattr(worker_dispatch.subprocess, "run", fake_run)
-    code, output = worker_dispatch._default_spawn(["pi", "-p"], {}, str(tmp_path))
-    assert code == 0
-    assert output == "ok"
+    monkeypatch.setattr(pi_rpc.shutil, "which", fake_which)
+    pi_rpc.PiSession(["pi", "--mode", "rpc"], {}, str(tmp_path), popen=fake_popen)
     assert seen["which"] == "pi"
     assert seen["argv"][0] == str(resolved)
-    assert seen["argv"][1] == "-p"
+    assert seen["argv"][1] == "--mode"
 
 
 def test_pi_worker_env_defaults_router_key_and_strips_cloud(tmp_path):

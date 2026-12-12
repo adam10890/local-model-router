@@ -300,7 +300,10 @@ def run_job(mpath):
                 beat=_lease_beater(lease_path),
             )
         except OSError:
-            rc, out = 127, "worker did not start"
+            if (jd / "stop.request").is_file():
+                rc, out = -15, "cancelled"
+            else:
+                rc, out = 127, "worker did not start"
     else:
         try:
             p = subprocess.run(
@@ -855,26 +858,6 @@ def _default_release(group, member):
     )
 
 
-def _default_spawn(argv, env, cwd):
-    argv = list(argv)
-    if argv:
-        argv[0] = shutil.which(argv[0]) or argv[0]
-    try:
-        proc = subprocess.run(
-            argv,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=TIMEOUT_S,
-        )
-        return proc.returncode, as_text(proc.stdout) + as_text(proc.stderr)
-    except subprocess.TimeoutExpired as exc:
-        return -1, as_text(exc.stdout) + as_text(exc.stderr) + "\nTIMEOUT"
-    except OSError:
-        return 127, "worker did not start"
-
-
 def _pi_prefix():
     raw = os.environ.get("WORKER_PI_PREFIX")
     if raw:
@@ -936,6 +919,164 @@ def _recover_around(root, release, alive):
     return found
 
 
+_DONE_STATES = {"cancelled", "done", "failed", "dead", "stale", "blocked"}
+_REUSE_FILES = (
+    "terminal.json",
+    "result.json",
+    "stop.request",
+    "steer.json",
+    "follow_up.json",
+    "steer.jsonl",
+    "follow_up.jsonl",
+)
+
+
+def _member_active(directory) -> bool:
+    """False once this member has been stopped, finished, or released."""
+    directory = Path(directory)
+    if (directory / "stop.request").is_file() or (
+        directory / "terminal.json"
+    ).is_file():
+        return False
+    if (directory / "result.json").is_file():
+        return False
+    lease = _read_json(directory / "lease.json")
+    if isinstance(lease, dict) and lease.get("released"):
+        return False
+    manifest = _read_json(directory / "manifest.json")
+    state = manifest.get("state") if isinstance(manifest, dict) else None
+    return state not in _DONE_STATES
+
+
+def _reset_member(directory) -> None:
+    """Drop the previous run's terminal files so the group can be used again."""
+    directory = Path(directory)
+    if not directory.is_dir():
+        return
+    for name in _REUSE_FILES:
+        path = directory / name
+        if path.is_file():
+            path.unlink()
+    lease = directory / "lease.json"
+    if lease.is_file():
+        lease.unlink()
+    manifest_path = directory / "manifest.json"
+    manifest = _read_json(manifest_path)
+    if isinstance(manifest, dict):
+        manifest["state"] = "waiting"
+        manifest["attempt"] = 1
+        fanout_lease.atomic_write(
+            manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2)
+        )
+
+
+_GROUP_GUARD = threading.Lock()
+_GROUP_OWNERS: dict[str, int] = {}
+
+
+def _acquire_group(root):
+    """One live dispatcher per fanout group. A dead owner's lock is replaced."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    key = str(root.resolve())
+    with _GROUP_GUARD:
+        owner = _GROUP_OWNERS.get(key)
+        if owner is not None and owner != threading.get_ident():
+            raise FanoutError(
+                "group_busy",
+                "That fanout group is already running.",
+            )
+        _GROUP_OWNERS[key] = threading.get_ident()
+    try:
+        return _acquire_group_file(root)
+    except Exception:
+        with _GROUP_GUARD:
+            if _GROUP_OWNERS.get(key) == threading.get_ident():
+                _GROUP_OWNERS.pop(key, None)
+        raise
+
+
+def _acquire_group_file(root):
+    lock = root / ".fanout.lock"
+    for _attempt in range(2):
+        try:
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            info = _read_json(lock) or {}
+            owner = info.get("owner_pid")
+            if owner and pi_rpc.pid_alive(owner) and int(owner) != os.getpid():
+                raise FanoutError(
+                    "group_busy",
+                    "That fanout group is already running.",
+                )
+            try:
+                lock.unlink()
+            except OSError:
+                raise FanoutError(
+                    "group_busy",
+                    "That fanout group is already running.",
+                ) from None
+            continue
+        os.write(fd, (json.dumps({"owner_pid": os.getpid()}) + "\n").encode("utf-8"))
+        os.close(fd)
+        return lock
+    raise FanoutError("group_busy", "That fanout group is already running.")
+
+
+def _release_group(lock) -> None:
+    if lock is not None:
+        info = _read_json(lock) or {}
+        if info.get("owner_pid") in (None, os.getpid()):
+            try:
+                Path(lock).unlink()
+            except OSError:
+                pass
+        key = str(Path(lock).parent.resolve())
+    else:
+        key = None
+    if key is None:
+        return
+    with _GROUP_GUARD:
+        if _GROUP_OWNERS.get(key) == threading.get_ident():
+            _GROUP_OWNERS.pop(key, None)
+
+
+def _tracker_cancelled(manifest, *, session, step) -> None:
+    """Tell the tracker and Pen & Paper that this job was cancelled."""
+    if not isinstance(manifest, dict):
+        return
+    cid = manifest.get("commitment_id")
+    job = manifest.get("job_id") or step
+    if cid:
+        try:
+            maakav(
+                [
+                    "update",
+                    cid,
+                    "--agent-status",
+                    "cancelled",
+                    "--idempotency-key",
+                    f"worker-{job}-cancel",
+                ]
+            )
+        except Exception:
+            pass
+    if session:
+        try:
+            with _OUTCOME_LOCK:
+                scribe_sink.record_worker_outcome(
+                    session,
+                    step,
+                    manifest.get("executor") or "pi",
+                    "cancelled",
+                    "cancelled",
+                    [f"job {job}"],
+                    blockers="cancelled",
+                )
+        except Exception:
+            pass
+
+
 def _write_member_manifest(
     directory, group, member, *, state, attempt, max_attempts, argv
 ):
@@ -951,7 +1092,7 @@ def _write_member_manifest(
         "argv": argv,
         "created_at": now(),
     }
-    path.write_text(json.dumps(body, ensure_ascii=False, indent=2), encoding="utf-8")
+    fanout_lease.atomic_write(path, json.dumps(body, ensure_ascii=False, indent=2))
     return body
 
 
@@ -996,6 +1137,9 @@ def run_fanout(
     alive = pi_rpc.pid_alive if alive is None else alive
     root = Path(jobs_root) if jobs_root else jobs_dir() / "fanout" / group
     root.mkdir(parents=True, exist_ok=True)
+    group_lock = _acquire_group(root)
+    for member in members:
+        _reset_member(root / member)
     pause = sleep or time.sleep
     ticks = clock or time.monotonic
     wait = 120 if wait_s is None else wait_s
@@ -1017,7 +1161,7 @@ def run_fanout(
                     group,
                     member,
                     state="waiting",
-                    attempt=0,
+                    attempt=1,
                     max_attempts=attempts,
                     argv=[],
                 )
@@ -1042,6 +1186,21 @@ def run_fanout(
                         directory, "cancelled", attempt=0, extra={"reason": "capacity"}
                     )
             raise FanoutError("capacity_refused", denied.message) from None
+        live = [member for member in members if _member_active(root / member)]
+        if not live:
+            for member in members:
+                directory = root / member
+                if (directory / "manifest.json").is_file() and not (
+                    directory / "terminal.json"
+                ).is_file():
+                    emit_terminal(
+                        directory, "cancelled", attempt=1, extra={"reason": "stop"}
+                    )
+            raise FanoutError(
+                "cancelled",
+                "The fanout was stopped before it reserved capacity.",
+            )
+        members = live
         reserve_started = True
         payload = reserve(group, members, ttl)
         budget = payload.get("context_budget") if isinstance(payload, dict) else None
@@ -1055,14 +1214,19 @@ def run_fanout(
                     if stop_refresh.is_set():
                         return
                     moment = _wall()
-                    for member in members:
+                    live = [
+                        member for member in members if _member_active(root / member)
+                    ]
+                    if not live:
+                        continue
+                    for member in live:
                         touch_lease(
                             root / member / "lease.json",
                             heartbeat_at=moment,
                             owner_pid=os.getpid(),
                         )
                     try:
-                        reserve(group, members, ttl)
+                        reserve(group, live, ttl)
                     except Exception:
                         continue
                     try:
@@ -1164,9 +1328,9 @@ def run_fanout(
                 manifest = _read_json(job["agent_dir"] / "manifest.json") or {}
                 manifest["state"] = "running"
                 manifest["attempt"] = attempt
-                (job["agent_dir"] / "manifest.json").write_text(
+                fanout_lease.atomic_write(
+                    job["agent_dir"] / "manifest.json",
                     json.dumps(manifest, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
                 )
                 touch_lease(
                     job["agent_dir"] / "lease.json",
@@ -1186,12 +1350,18 @@ def run_fanout(
                     break
                 if attempt < job["max_attempts"]:
                     manifest["state"] = "waiting"
-                    (job["agent_dir"] / "manifest.json").write_text(
+                    manifest["attempt"] = attempt + 1
+                    fanout_lease.atomic_write(
+                        job["agent_dir"] / "manifest.json",
                         json.dumps(manifest, ensure_ascii=False, indent=2),
-                        encoding="utf-8",
                     )
                     continue
                 status = "failed"
+            if status == "done" and any(
+                line.lstrip().startswith("BLOCKED:")
+                for line in (output or "").splitlines()
+            ):
+                status = "blocked"
             summary = redact(output or "")[:300] or status
             wrote = emit_terminal(
                 job["agent_dir"],
@@ -1252,6 +1422,7 @@ def run_fanout(
                 except Exception:
                     pass
                 touch_lease(root / member / "lease.json", released=True)
+        _release_group(group_lock)
 
 
 def stop_member(group, member, *, jobs_root=None, release=None, kill=None):
@@ -1266,37 +1437,47 @@ def stop_member(group, member, *, jobs_root=None, release=None, kill=None):
         raise FanoutError(
             "worker_not_found", "No fanout worker matches that group and member."
         )
+    if (directory / "terminal.json").is_file() or (directory / "result.json").is_file():
+        return {
+            "ok": True,
+            "status": "cancelled",
+            "group": group,
+            "member": member,
+            "released": True,
+            "terminal": False,
+        }
     (directory / "stop.request").write_text("stop\n", encoding="utf-8")
     lease = _read_json(directory / "lease.json") or {}
     killer = kill or pi_rpc.kill_process_tree
     worker_pid = lease.get("worker_pid")
-    if worker_pid:
-        killer(worker_pid)
+    # Let the dispatcher send abort before the tree is killed.
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and not (directory / "terminal.json").is_file():
+        if worker_pid and not pi_rpc.pid_alive(worker_pid):
+            break
+        time.sleep(0.05)
+    if worker_pid and not (directory / "terminal.json").is_file():
+        if not (directory / "result.json").is_file():
+            killer(worker_pid)
     releaser = release or _default_release
     try:
         releaser(group, member)
     except Exception:
         pass
     touch_lease(directory / "lease.json", released=True)
+    manifest = _read_json(directory / "manifest.json") or {
+        "executor": "pi",
+        "member": member,
+        "job_id": f"{group}-{member}",
+    }
     wrote = emit_terminal(
         directory,
         "cancelled",
-        attempt=int(lease.get("attempt") or 1),
+        attempt=int(lease.get("attempt") or manifest.get("attempt") or 1),
         extra={"reason": "stop"},
     )
     if wrote:
-        try:
-            scribe_sink.record_worker_outcome(
-                group,
-                member,
-                "pi",
-                "cancelled",
-                "cancelled",
-                [f"page {member}"],
-                blockers="cancelled",
-            )
-        except Exception:
-            pass
+        _tracker_cancelled(manifest, session=group, step=member)
     return {
         "ok": True,
         "status": "cancelled",
@@ -1318,10 +1499,10 @@ def queue_control(group, member, kind, message, *, jobs_root=None):
         raise FanoutError(
             "worker_not_found", "No fanout worker matches that group and member."
         )
-    name = "steer.json" if kind == "steer" else "follow_up.json"
-    (directory / name).write_text(
-        json.dumps({"message": message}) + "\n", encoding="utf-8"
-    )
+    name = "steer.jsonl" if kind == "steer" else "follow_up.jsonl"
+    path = directory / name
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"message": message}) + "\n")
     return {"ok": True, "queued": kind, "group": group, "member": member}
 
 
@@ -1353,14 +1534,40 @@ def cmd_stop(a):
             if match is None or not match.get("job_dir"):
                 raise FanoutError("worker_not_found", "No job matches that id.")
             directory = Path(match["job_dir"])
-            (directory / "stop.request").write_text("stop\n", encoding="utf-8")
-            lease = _read_json(directory / "lease.json") or {}
-            pid = lease.get("worker_pid") or match.get("runner_pid")
-            if pid:
-                pi_rpc.kill_process_tree(pid)
+            if (
+                not (directory / "terminal.json").is_file()
+                and not (directory / "result.json").is_file()
+            ):
+                (directory / "stop.request").write_text("stop\n", encoding="utf-8")
+                lease = _read_json(directory / "lease.json") or {}
+                pid = lease.get("worker_pid") or match.get("runner_pid")
+                deadline = time.monotonic() + 2
+                while (
+                    time.monotonic() < deadline
+                    and not (directory / "terminal.json").is_file()
+                ):
+                    if pid and not pi_rpc.pid_alive(pid):
+                        break
+                    time.sleep(0.05)
+                if (
+                    pid
+                    and not (directory / "terminal.json").is_file()
+                    and not (directory / "result.json").is_file()
+                ):
+                    pi_rpc.kill_process_tree(pid)
+            else:
+                lease = _read_json(directory / "lease.json") or {}
             wrote = emit_terminal(
-                directory, "cancelled", attempt=int(lease.get("attempt") or 1)
+                directory,
+                "cancelled",
+                attempt=int((lease or {}).get("attempt") or match.get("attempt") or 1),
             )
+            if wrote:
+                _tracker_cancelled(
+                    match,
+                    session=match.get("pnp_session") or match.get("group"),
+                    step=match.get("step_id") or match.get("member") or "s1",
+                )
             result = {
                 "ok": True,
                 "status": "cancelled",

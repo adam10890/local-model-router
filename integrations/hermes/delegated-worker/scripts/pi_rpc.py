@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import threading
 
@@ -47,7 +48,9 @@ def pid_alive(pid) -> bool:
                 text=True,
             )
         except (OSError, subprocess.TimeoutExpired):
-            return False
+            return True
+        if done.returncode not in (0, None):
+            return True
         text = done.stdout or ""
         return str(pid) in text and "No tasks" not in text
     try:
@@ -71,23 +74,25 @@ def kill_process_tree(pid) -> bool:
         return False
     if os.name == "nt":
         try:
-            subprocess.run(
+            done = subprocess.run(
                 ["taskkill", "/PID", str(pid), "/T", "/F"],
                 capture_output=True,
                 timeout=30,
             )
         except (OSError, subprocess.TimeoutExpired):
             return False
-        return True
+        return done.returncode == 0
     try:
-        os.killpg(pid, 9)
+        os.killpg(pid, signal.SIGKILL)
+        return True
     except ProcessLookupError:
-        return False
+        pass
     except OSError:
-        try:
-            os.kill(pid, 9)
-        except OSError:
-            return False
+        pass
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        return False
     return True
 
 
@@ -115,6 +120,8 @@ class PiSession:
         self._lock = threading.Lock()
         self._seq = 0
         self.settled = threading.Event()
+        self._chunks: list[str] = []
+        self._text_lock = threading.Lock()
         self._reader = threading.Thread(target=self._read_stdout, daemon=True)
         self._reader.start()
         self._stderr = threading.Thread(target=self._drain_stderr, daemon=True)
@@ -130,7 +137,12 @@ class PiSession:
         box = {"id": ident, "event": threading.Event(), "record": None}
         with self._lock:
             self._pending[ident] = box
-        self._write(body)
+        try:
+            self._write(body)
+        except OSError as exc:
+            with self._lock:
+                self._pending.pop(ident, None)
+            raise PiRpcError("rpc_closed") from exc
         return box
 
     def finish(self, box: dict):
@@ -209,8 +221,19 @@ class PiSession:
             if isinstance(record, dict):
                 self._on_record(record)
 
+    def output(self) -> str:
+        with self._text_lock:
+            return "".join(self._chunks)
+
+    def _remember(self, text: str) -> None:
+        if not text:
+            return
+        with self._text_lock:
+            self._chunks.append(text)
+
     def _on_record(self, record: dict) -> None:
-        if record.get("type") == "response":
+        kind = record.get("type")
+        if kind == "response":
             ident = record.get("id")
             with self._lock:
                 box = self._pending.pop(ident, None) if ident else None
@@ -218,7 +241,24 @@ class PiSession:
                 box["record"] = record
                 box["event"].set()
             return
-        if record.get("type") == "agent_settled":
+        if kind == "message_update":
+            event = record.get("assistantMessageEvent") or {}
+            if isinstance(event, dict) and event.get("type") == "text_delta":
+                delta = event.get("delta")
+                if isinstance(delta, str):
+                    self._remember(delta)
+            return
+        if kind == "message_end":
+            message = record.get("message") or {}
+            if isinstance(message, dict) and message.get("role") == "assistant":
+                text = _assistant_text(message.get("content"))
+                current = self.output()
+                if text and text.startswith(current) and len(text) > len(current):
+                    self._remember(text[len(current) :])
+                elif text and not current:
+                    self._remember(text)
+            return
+        if kind == "agent_settled":
             self.settled.set()
 
     def _drain_stderr(self) -> None:
@@ -231,21 +271,53 @@ class PiSession:
             return
 
 
+def _assistant_text(content) -> str:
+    """Assistant text from a Pi ``message_end`` content value."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict) and block.get("type") == "text":
+            text = block.get("text")
+            if isinstance(text, str):
+                parts.append(text)
+    return "".join(parts)
+
+
 def _take_message(path) -> str | None:
+    """Pop the oldest queued control line. One file holds many messages."""
     if not path.is_file():
         return None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    try:
-        path.unlink()
+        lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
         return None
-    if not isinstance(payload, dict):
-        return None
-    message = payload.get("message")
-    return message if isinstance(message, str) and message else None
+    message = None
+    kept = []
+    for line in lines:
+        if not line.strip():
+            continue
+        if message is None:
+            try:
+                payload = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(payload, dict) and isinstance(payload.get("message"), str):
+                message = payload["message"]
+                continue
+        kept.append(line)
+    try:
+        if kept:
+            path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        else:
+            path.unlink()
+    except OSError:
+        return message
+    return message or None
 
 
 def run_prompt(
@@ -277,17 +349,19 @@ def run_prompt(
     def _cancelled():
         try:
             session.abort(timeout=5)
-        except PiRpcError:
+        except (PiRpcError, OSError):
             pass
         kill(session.proc.pid)
-        return -15, "cancelled"
+        return -15, session.output() or "cancelled"
 
     try:
         session.settled.clear()
         try:
             pending = session.start("prompt", {"message": message})
-        except PiRpcError:
-            return 1, "worker did not accept the prompt"
+        except (PiRpcError, OSError):
+            if control is not None and (control / "stop.request").is_file():
+                return -15, session.output() or "cancelled"
+            return 1, session.output() or "worker did not accept the prompt"
         deadline = time.monotonic() + timeout
         accepted = None
         while time.monotonic() < deadline and accepted is None:
@@ -298,8 +372,10 @@ def run_prompt(
             if pending["event"].wait(0.05):
                 try:
                     accepted = session.finish(pending)
-                except PiRpcError:
-                    return 1, "worker did not accept the prompt"
+                except (PiRpcError, OSError):
+                    if control is not None and (control / "stop.request").is_file():
+                        return -15, session.output() or "cancelled"
+                    return 1, session.output() or "worker did not accept the prompt"
                 break
             if session.proc.poll() is not None:
                 return (
@@ -314,41 +390,36 @@ def run_prompt(
         disposition = (accepted.get("data") or {}).get("disposition")
         if disposition == "handled":
             session.close()
-            return 0, "handled"
-        deadline = time.monotonic() + timeout
+            return 0, session.output() or "handled"
         while time.monotonic() < deadline:
             if beat is not None:
                 beat()
             if control is not None and (control / "stop.request").is_file():
-                try:
-                    session.abort(timeout=5)
-                except PiRpcError:
-                    pass
-                kill(session.proc.pid)
-                return -15, "cancelled"
+                return _cancelled()
             if control is not None:
-                steer = _take_message(control / "steer.json")
+                steer = _take_message(control / "steer.jsonl")
                 if steer:
                     try:
                         session.steer(steer, timeout=5)
-                    except PiRpcError:
+                    except (PiRpcError, OSError):
                         pass
-                follow = _take_message(control / "follow_up.json")
+                follow = _take_message(control / "follow_up.jsonl")
                 if follow:
                     try:
                         session.follow_up(follow, timeout=5)
-                    except PiRpcError:
+                    except (PiRpcError, OSError):
                         pass
             if session.settled.wait(0.05):
-                session.close()
+                text = session.output()
                 try:
                     rc = session.proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     kill(session.proc.pid)
-                    rc = 0
+                    return -1, text
+                session.close()
                 if rc not in (0, None):
-                    return rc, "settled"
-                return 0, "settled"
+                    return rc, text
+                return 0, text
             if session.proc.poll() is not None:
                 return (
                     session.proc.returncode
