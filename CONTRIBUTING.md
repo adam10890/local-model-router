@@ -11,6 +11,8 @@ task, and finish merge cleanup before starting the next task.
 - `docs/development/git-workflow.md` before creating, merging, deleting, or
   handing off branches.
 - `CLAUDE.md` when using Claude Code.
+- `docs/dev-debt.md`: checks that merged changes still owe. The root
+  `AGENTS.md` says when to run and update it.
 
 ## Branch contract
 
