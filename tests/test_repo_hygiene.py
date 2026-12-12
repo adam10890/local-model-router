@@ -79,6 +79,8 @@ def _leaks(text: str) -> list[str]:
 def test_tracked_files_carry_no_personal_or_machine_data(tracked):
     hits = []
     for name in tracked:
+        if name == "tests/test_repo_hygiene.py":
+            continue  # its own fake samples below
         try:
             text = (ROOT / name).read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError):
