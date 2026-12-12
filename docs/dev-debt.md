@@ -55,6 +55,51 @@ The rule that makes every agent read and pay this ledger lives in the root
      `stop --job-id <job_id>` returns `terminal: false` and kills nothing.
   3. Close the two `debt D2` commitments in maakav.
 
+### D3. Autostart after a real Windows reboot
+
+- **Owed by:** PR #67, merged 2026-12-12 by Adam's decision.
+- **Why open:** the launcher was checked by reading it and by a PowerShell
+  parse in CI. No Task Scheduler, no sign-in, and no reboot ran it.
+- **Needs:** the Windows PC that runs Imperium, a reboot, and a sign-in.
+- **Check** (from the Imperium folder, after pulling `main`):
+  1. Run `START.bat`. On the PC where `STOP.bat` had disabled the task, this
+     is the one-time repair. Pass: it says Imperium is running in the
+     background, and `-Action status` shows `"enabled":true` and
+     `"paused":false`.
+  2. Run `STOP.bat` and wait two minutes. Pass: the router stays down, and
+     status shows `"enabled":true` and `"paused":true`.
+  3. Reboot and sign in. Pass: within 5 minutes,
+     `http://127.0.0.1:9000/health` returns `lmm-router-observer`, Hermes on
+     WhatsApp answers with the local model, and status shows
+     `"paused":false`.
+  4. Run `-Action off`, then reboot and sign in. Pass: Imperium does not
+     start. Run `START.bat`. Pass: it starts, and autostart is on again.
+  5. Run `START.bat` twice while Imperium runs. Pass: only one router process
+     and one task instance.
+
+### D4. The Now page against the live fleet
+
+- **Owed by:** PR #68, merged 2026-12-12 by Adam's decision.
+- **Why open:** `GET /fleet/live` and the Now page were checked only with
+  fixture files, fake slots, and the Chromium gate's fixture payload. The
+  session had no running Imperium, llama-server, or Hermes.
+- **Needs:** the Windows PC with Imperium, Hermes, and Pi running, and the
+  dashboard at `http://127.0.0.1:9000/ui#/now`.
+- **Check:**
+  1. With no job running, open the Now page. Pass: Tasks shows no tasks, not
+     "job folder missing". If it says missing, the router and the delegated
+     worker see different job folders (for example, Hermes in WSL); record
+     both paths.
+  2. While D1's fanout runs, watch the page. Pass: both pages are listed with
+     attempt, elapsed time, and a heartbeat age under two minutes, and they
+     leave the page when they end.
+  3. Pass: the Hermes card shows the real pin and placement (GPU on
+     `slot_chat`, or `utility_cpu` while a trigger hold is active). Each
+     llama-server shows its real `-np` slot count, and the pool, `B(N)`, and
+     `N_eff` match `GET /fleet/capacity`.
+  4. Stop llama-server. Pass: that server shows as unreachable, not with zero
+     slots.
+
 ## Paid
 
 None yet.

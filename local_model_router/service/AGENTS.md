@@ -131,6 +131,15 @@ point: `__main__.py` (`python -m local_model_router`).
   `B(N) = (P - M) / N_eff` with `N_eff = max(active reservations, 1)`.
   Zero reservations means solo Hermes and `B(1) = P - M`. Scale-down holds
   the previous `N_eff` for `T_cool = max(2 * POLL_INTERVAL_S, 30s)`.
+  `GET /fleet/live` composes that snapshot with fleet slots, the Hermes and
+  Pi pins, and the executor's job files (the same root as `worker_dispatch`:
+  `WORKER_JOBS_DIR`, else `%LOCALAPPDATA%\hermes\delegated-worker\jobs`).
+  A job with `terminal.json` or `result.json` has ended and is not listed.
+  It does not store job state (ADR-0017) and it does not move Hermes onto
+  `utility_cpu` when a fanout reservation is active. A missing or
+  unreachable source is reported as such, not as zero. Prompt
+  bodies, the `notify` field, and local model directories stay out of the
+  payload. Job and lease parsing lives only in `live_jobs.py`.
   `x-parallel-group` is read next to `x-agent-id`. `sleep_idle_seconds` is
   off unless it is greater than `active_window_seconds` (900). The GPU hot
   path stays `-np 3`, `--kv-unified`, and `--cache-idle-slots`.

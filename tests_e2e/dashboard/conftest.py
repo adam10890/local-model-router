@@ -115,6 +115,7 @@ class Dashboard:
         "/routing/request",
         "/v1/chat/completions",
         "/diagnostics/report",
+        "/fleet/live",
     )
 
     def __init__(self, page, base_url: str):
@@ -359,6 +360,29 @@ class Dashboard:
                         "auth_enabled": False,
                     },
                     "collection_errors": [],
+                },
+            ),
+            "/fleet/live": ApiResponse(
+                200,
+                {
+                    "ok": True,
+                    "tasks": {"status": "missing", "groups": None},
+                    "allocation": {
+                        "status": "unavailable",
+                        "budget": {
+                            "pool_tokens": None,
+                            "budget_tokens": None,
+                            "n_eff": None,
+                            "kv_used_tokens": None,
+                        },
+                        "reservations": None,
+                        "servers": [],
+                    },
+                    "models": {
+                        "hermes": {"placement": "unknown", "pin": None, "model": None, "lane": None},
+                        "workers": [],
+                    },
+                    "routing": {"holds": [], "hermes_placement": "unknown"},
                 },
             ),
         }

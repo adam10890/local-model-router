@@ -433,6 +433,22 @@ class FleetStore:
             ).fetchone()
         return int(row["n"] if row else 0)
 
+    def list_open_requests(self, limit: int = 32) -> list[Dict[str, Any]]:
+        """In-flight rows only. No prompt text is stored on this table."""
+        capped = max(1, min(int(limit), 64))
+        with self._db() as conn:
+            rows = conn.execute(
+                """
+                SELECT agent_id, slot_id, model, admission_lane, status, created_at
+                FROM requests
+                WHERE status NOT IN ('completed', 'failed', 'rejected')
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (capped,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def open_request_count_all(self) -> int:
         """Every in-flight request. Hermes often omits ``x-agent-id``."""
         with self._db() as conn:

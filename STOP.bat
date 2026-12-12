@@ -37,8 +37,11 @@ if not exist "%PYTHON%" (
     exit /b 1
 )
 
-if exist "%IMPERIUM_HOME%\autostart\imperium_autostart.ps1" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File "%IMPERIUM_HOME%\autostart\imperium_autostart.ps1" -Action disable -RouterRoot "%CD%" >nul 2>nul
+rem Stop for this session only. The paused marker keeps the autostart supervisor
+rem from restarting the router; START.bat or the next sign-in clears it, and
+rem autostart stays on. Turning autostart off is imperium_autostart.ps1 -Action off.
+if exist "%LOCALAPPDATA%\Imperium\autostart\imperium_autostart.ps1" (
+    echo paused>"%LOCALAPPDATA%\Imperium\autostart\paused"
 )
 
 "%PYTHON%" -m local_model_router shutdown
