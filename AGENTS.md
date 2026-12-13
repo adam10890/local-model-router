@@ -59,6 +59,10 @@ Do not introduce Agent Zero imports or assumptions into this codebase.
   default model, allowed models, auto-route policy per `X-App-Id`.
 - `local_model_router/harnesses/` — dedicated harness identities, pinned model
   connections, setup manifests, and atomic `conf/harnesses.yaml` persistence.
+- The optional Hermes taint-gate integration holds recognized direct writes
+  to operator-configured review-only paths in every session. Keep external
+  trust rules and scheduled job IDs in local settings. Test both clean and
+  tainted sessions with synthetic inputs before deploying.
 - `conf/` — fleet description. `llama_cpp_servers.yaml` is local-only
   (gitignored); the `.example` variant is the committed reference.
   `upstreams.yaml`, `apps.yaml`, `harnesses.yaml`, and `agents.yaml` are
