@@ -8,9 +8,9 @@ taint = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = taint
 spec.loader.exec_module(taint)
 
-HOME = "C:/Users/frant/AppData/Local/hermes"
-P = taint.Policy(untrusted_dirs=("C:/Users/frant/Downloads",),
-                 protected_roots=(HOME + "/skills", HOME + "/memories", "C:/Users/frant/.agents/skills"))
+HOME = "C:/Users/user/AppData/Local/hermes"
+P = taint.Policy(untrusted_dirs=("C:/Users/user/Downloads",),
+                 protected_roots=(HOME + "/skills", HOME + "/memories", "C:/Users/user/.agents/skills"))
 
 
 def d(tool, args, policy=P):
@@ -27,13 +27,13 @@ def test_allowlist_and_moltbook_always_untrusted():
     assert d("web_extract", {"urls": ["https://github.com/someone/else"]}) == ["web_extract: github.com"]
     allow_all = taint.Policy(allowlist=("moltbook.com", "www.moltbook.com"))
     assert d("web_extract", {"urls": ["https://www.moltbook.com/post/1"]}, allow_all)
-    assert d("read_file", {"path": "C:/Users/frant/.config/moltbook/credentials.json"}) == ["read_file: moltbook"]
+    assert d("read_file", {"path": "C:/Users/user/.config/moltbook/credentials.json"}) == ["read_file: moltbook"]
 
 
 def test_terminal_network_calls():
     assert d("terminal", {"command": "curl -s https://www.moltbook.com/api/v1/feed"})
     assert d("terminal", {"command": "curl -s http://localhost:8089/fleet/capacity"}) == []
-    assert d("terminal", {"command": "curl http://192.168.1.20:8080/health"}) == []
+    assert d("terminal", {"command": "curl http://10.20.30.40:8080/health"}) == []
     assert d("terminal", {"command": "Invoke-WebRequest $u -OutFile x"}) == ["terminal: network call, host unknown"]
     assert d("terminal", {"command": "git clone https://github.com/adam10890/local-model-router"}) == []
     assert d("terminal", {"command": "git commit -m 'see https://evil.example/x'"}) == []
@@ -44,14 +44,14 @@ def test_terminal_network_calls():
 def test_browser_without_known_page_taints():
     assert d("browser_exec", {"code": "await page.click('#go')"}) == ["browser_exec: page not known"]
     assert d("browser_exec", {"code": "await page.goto('http://localhost:3000')"}) == []
-    assert d("vision_analyze", {"image_url": "C:/Users/frant/AppData/Local/hermes/image_cache/a.jpg"}) == []
+    assert d("vision_analyze", {"image_url": "C:/Users/user/AppData/Local/hermes/image_cache/a.jpg"}) == []
     assert d("vision_analyze", {"image_url": "https://img.example.com/a.png"})
 
 
 def test_untrusted_skills_dirs_bridge_and_delegation():
     assert d("skill_view", {"name": "agent-platform-onboarding"})
     assert d("skill_view", {"name": "kubutz"}) == []
-    assert d("read_file", {"path": "C:\\Users\\frant\\Downloads\\invoice.txt"}) == ["read_file: file from C:/Users/frant/Downloads"]
+    assert d("read_file", {"path": "C:\\Users\\user\\Downloads\\invoice.txt"}) == ["read_file: file from C:/Users/user/Downloads"]
     assert d("tool_call", {"calls": [{"name": "web_search", "arguments": "{\"query\": \"x\"}"}]}) == ["web_search"]
     assert d("tool_call", {"calls": [{"name": "process_manage", "arguments": {"action": "list"}}]}) == []
     assert d("delegate_task", {"tasks": [{"goal": "research"}]}) == ["delegate_task: subagent may browse"]
@@ -65,12 +65,12 @@ def test_write_kind():
     assert wk("skill_manage", {"operations": [{"action": "patch"}]}) == "skills"
     assert wk("skill_manage", {"action": "create", "name": "x"}) == "skills"
     assert wk("skill_manage", {"action": "list"}) is None
-    assert wk("write_file", {"path": "C:\\Users\\frant\\AppData\\Local\\hermes\\skills\\x\\SKILL.md"}) == "file"
-    assert wk("patch", {"path": "C:/Users/frant/.agents/skills/y/SKILL.md"}) == "file"
-    assert wk("write_file", {"path": "C:/Users/frant/kubutz/README.md"}) is None
+    assert wk("write_file", {"path": "C:\\Users\\user\\AppData\\Local\\hermes\\skills\\x\\SKILL.md"}) == "file"
+    assert wk("patch", {"path": "C:/Users/user/.agents/skills/y/SKILL.md"}) == "file"
+    assert wk("write_file", {"path": "C:/Users/user/kubutz/README.md"}) is None
     assert wk("terminal", {"command": "Set-Content $env:LOCALAPPDATA\\hermes\\skills\\a\\SKILL.md 'x'"}) == "shell"
     assert wk("terminal", {"command": "echo x >> ~/AppData/Local/hermes/memories/MEMORY.md"}) == "shell"
-    assert wk("terminal", {"command": "type C:\\Users\\frant\\AppData\\Local\\hermes\\skills\\a\\SKILL.md"}) is None
+    assert wk("terminal", {"command": "type C:\\Users\\user\\AppData\\Local\\hermes\\skills\\a\\SKILL.md"}) is None
 
 
 def test_cron_job_of():
