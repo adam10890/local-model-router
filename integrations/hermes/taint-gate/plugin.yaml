@@ -1,0 +1,6 @@
+name: taint-gate
+version: 0.1.0
+description: "Write approval only where it matters: memory and skill writes are staged for approval in sessions that touched untrusted content (Moltbook, non-allowlisted sites, web search, Downloads). Clean sessions write freely."
+author: Adam Frantz
+provides_hooks:
+  - pre_tool_call
