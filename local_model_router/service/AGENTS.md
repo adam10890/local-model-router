@@ -36,7 +36,10 @@ point: `__main__.py` (`python -m local_model_router`).
 - `fleet_manager.py` owns agent identity, per-slot admission queues, SQLite state.
 - `capacity.py` owns the live llama-server capacity poller, EWMA trackers,
   Pi fanout context reservations, and the pure parallel / CPU-overflow /
-  GPU-swap decision.
+  GPU-swap decision. Speed and CPU overflow checks are shadow-only at
+  admission. Keep KV, slot capacity, swaps, pins and fanout holds authoritative.
+  GET /fleet/capacity exposes process-local shadow counters by priority.
+  Match cache_n only to its live request, never persist prompt content.
 - `hermes_sync.py` owns the optional Hermes restart when the published
   context pool changes. It does not edit Hermes config files.
 - `fleet_control.py` owns the opt-in start/stop facade over

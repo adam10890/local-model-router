@@ -4,6 +4,11 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Per-priority shadow admission counters on GET /fleet/capacity. Per-slot
+  measurements and matched cache observations do not change live dispatch.
+
 ### Documentation
 
 - Router hardening proposals: `docs/proposals/router-hardening-2026-12.md`, Proposed ADR-0029, ADR-0030 and ADR-0031, queue entry Q9, a token-estimate measurement script, and three strict expected-failure tests. No runtime behavior changed.

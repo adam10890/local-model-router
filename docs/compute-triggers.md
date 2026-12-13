@@ -32,3 +32,22 @@ Imperium מחזיק מכונת מצבים דטרמיניסטית בזיכרון 
     ```json
     {"event": "harness_deactivate", "harness": "agent_zero"}
     ```
+
+## Admission measurements
+
+Use GET /fleet/capacity and inspect shadow by priority. Counters reset with
+the process. Each local capacity attempt counts once, including unavailable
+and idle slots. On a contended slot the router estimates the whole prompt at
+arrival (cache_guess). It checks measured rates for this slot and the next
+concurrency level. Missing rates count as unknown. The shadow:decode_floor
+and shadow:ttft counters describe estimated violations. shadow:cpu_overflow
+requires eligible work and a measured CPU service time. Pinned work stays
+on its selected server. These counters never change admission.
+
+For a matching completed request with cache_n and an admission-time prefill
+rate and deadline, cache_measured counts the sample. shadow:ttft_measured
+counts violations using uncached tokens. shadow:ttft_saved_by_cache counts
+estimated misses that fit only with the observed cache. These are retrospective
+estimates. Cache size is unavailable before a reply. Do not subtract an
+earlier request's cache from a new prompt or its KV reservation. Compare
+counts over a representative week before considering any enforcement.

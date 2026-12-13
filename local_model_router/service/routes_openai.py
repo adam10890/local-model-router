@@ -1123,8 +1123,12 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                 type(exc).__name__,
             )
         finally:
-            if timings and status == "completed" and slot_id and ctx.capacity is not None:
-                ctx.capacity.observe_timings(slot_id, timings)
+            if (status == "completed" and slot_id and ctx.capacity is not None
+                    and admission is not None and cache_status != "HIT"):
+                ctx.capacity.observe_completion(
+                    slot_id, capacity_hold, timings or {}, usage.get("prompt_tokens"),
+                    admission.queued_ms, duration_ms,
+                )
             hold = capacity_hold
             capacity_hold = None
             if hold is not None and ctx.capacity is not None:
