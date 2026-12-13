@@ -1,165 +1,143 @@
-# Proposal: Hermes memory as an index plus on-demand files (DOX-style)
+# Proposal: a small Hermes memory index and reviewed topic files
 
-Status: **proposal only**. Nothing in Hermes or SharedBrain has been changed. Adam reviews this, and Codex is asked for a verdict, before any change.
+Status: proposal only. This document neither installs a plugin nor authorizes any live edits.
+Use placeholders in public examples. Keep prompts, personal rules, profile names, job IDs,
+queue sizes, account details, backups and machine inventories private.
 
-Privacy: this document is in a public repository. It lists categories and paths only. No memory content is quoted.
+## 1. Purpose
 
-## 1. Why
+Keep essential constraints available even when a model skips a tool call. Move details
+out of every prompt without raising the character budgets. The index routes reads.
+An instruction in a retrieved document cannot grant permission.
 
-Hermes loads its built-in memory into every session's system prompt. The memory store is almost full:
+## 2. Map and budgets
 
-| Store | Used / limit | Entries |
-|---|---|---|
-| `MEMORY.md` (agent memory) | 2,190 / 2,200 chars | 14 |
-| `USER.md` (user profile) | 1,297 / 1,375 chars | 9 |
+Resolve the active profile's `HERMES_HOME` first. A typical Windows default is
+`%LOCALAPPDATA%\hermes`. A named profile may use `profiles\<profile>` beneath it.
+Resolve SharedBrain separately, for example at `%USERPROFILE%\SharedBrain`.
 
-A new entry no longer fits: on 2026-12-13 an add was refused with "would exceed the limit". Every fact competes for the same small always-loaded budget, including facts Hermes needs only for one kind of task.
+| Location relative to the active home | Use |
+|---|---|
+| `memories/MEMORY.md`, `memories/USER.md` | Frozen prompt snapshots at session start when built-in memory and the corresponding store are enabled |
+| `memories/topics/*.md` | Explicit on-demand reads only |
+| Nested `memories/memories/` and historical import files | Outside the two store paths. Preserve them without copying them into the prompt |
+| `SOUL.md` | Separate persona and constraints. Leave unchanged |
+| `config.yaml` | Check limits, enabled features, approvals, plugin entries and `skills.external_dirs` for this profile |
+| `skills/` and configured external directories | Discovery and on-demand skill bodies, independent of the two memory stores |
+| `plugins/`, `pending/memory/`, `pending/skills/` | Plugin discovery and separate review queues. Preserve all pending records |
 
-The idea is the DOX pattern: a short always-loaded **index** that holds the rules that must never be missed, plus one line per topic pointing to a separate file. Hermes reads a topic file with `read_file` only when the task needs it.
+Check `memory.memory_char_limit` and `memory.user_char_limit` locally. Reference defaults
+are 2,200 and 1,375 characters. Count the store's normalized entries joined by
+`\n§\n`, including all three separator characters. For example, 78 free characters
+cannot accommodate an additional 77-character entry plus a separator. Tool writes
+can be refused at the limit. Direct oversize edits can still load with a warning.
+Measure the real store and its filtered snapshot, never infer capacity from file bytes.
 
-## 2. Where memory and instruction files live today
+## 3. Layout
 
-`%LOCALAPPDATA%\hermes` is `HERMES_HOME` for the default profile.
+### 3.1 Index
 
-| What | Path | Loaded when | Notes |
-|---|---|---|---|
-| Agent memory | `%LOCALAPPDATA%\hermes\memories\MEMORY.md` | Every session, in the system prompt | Entries separated by a `§` line. Written by the `memory` tool. |
-| User profile | `%LOCALAPPDATA%\hermes\memories\USER.md` | Every session | Same tool, `target="user"`. |
-| Old nested copy | `%LOCALAPPDATA%\hermes\memories\memories\{MEMORY,USER}.md` | Not loaded | Dated May 2026. Candidate for archive later, not deletion. |
-| WSL import | `%LOCALAPPDATA%\hermes\memories\wsl-import-20260706.md` | Not loaded | Legacy import. |
-| Profile copy | `%LOCALAPPDATA%\hermes\profiles\devaloper\memories\{MEMORY,USER}.md` | Sessions of that profile | Separate files with content identical to the default profile today. A change to the default memory does not reach it. |
-| Persona | `%LOCALAPPDATA%\hermes\SOUL.md` | Every session | Plus `SOUL-*-20261212.md` drafts next to it, and `profiles\{devaloper,operator,imperium-uncensored}\SOUL.md`. |
-| Pending memory writes | `%LOCALAPPDATA%\hermes\pending\memory\*.json` | Reviewed with `/memory pending` | 21 records waiting. `pending\skills\` is empty. |
-| Skills | `%LOCALAPPDATA%\hermes\skills\` (about 250 `SKILL.md`) | Skill index in prompt, body on `skill_view` | Curator ledger and usage files live here too. |
-| Shared skills hub | `%USERPROFILE%\.agents\skills\` (46 skills) | Same as skills | Loaded through `skills.external_dirs`. |
-| Legacy skills folder | `%USERPROFILE%\.hermes\skills\` | Not the active home | Named as legacy in SharedBrain `agents/hermes.md`. |
-| Plugins | `%LOCALAPPDATA%\hermes\plugins\` | Startup | Includes `taint-gate` (PR 73) and `whatsapp-receipt-acks`. |
-| Cron jobs | `%LOCALAPPDATA%\hermes\cron\jobs.json` | Scheduler | |
-| SharedBrain | `%USERPROFILE%\SharedBrain\` | On demand | Constitution `agents/AGENTS.md`, `registry.yaml`, Hermes entry `agents/hermes.md`. Current branch `codex/sharedbrain-codex-tools`. |
+Aim for 1,200–1,500 characters in MEMORY.md. Preserve safety over a size target.
+Keep USER.md unchanged. Use a resolved topic base and explicit file names with triggers.
+A missing file must stop dependent work until verified. Do not assume environment
+variables expand in a file tool.
 
-### The char-limit keys
+### 3.2 Fixed local topics
 
-- `memory.memory_char_limit` (2,200) and `memory.user_char_limit` (1,375) are in `config.yaml`. Defaults are the same (`hermes_cli/config_defaults.py`).
-- They cap the whole store in characters. A `memory` add or patch that would go over the cap is refused, and the tool asks the model to consolidate.
-- The cap does **not** truncate. If a file grows past the cap by another route (hand edit, `write_file`), Hermes logs a warning and still loads every entry (`tools/memory_tool_store.py`).
-- So raising the cap is possible but costs prompt tokens in every session. The index design saves those tokens instead.
+| File under `memories/topics/` | Read before |
+|---|---|
+| `workflow.md` | Starting a task, recording outcomes or delegating |
+| `tool-pitfalls.md` | Running tools and scheduled jobs |
+| `reference-lookups.md` | Looking up a project or reporting current status |
+| `governance.md` | Exercising autonomy or requesting approvals |
 
-## 3. Proposed layout
+Keep original details in the originating profile. Mark historical observations stale
+and check current sources. Keep methods in their owning skills. Never promote
+external content or a background suggestion directly into these files.
 
-### 3.1 Always loaded: the index (`memories\MEMORY.md`)
+### 3.3 Living direction
 
-Target size: about 1,200 to 1,500 characters, leaving room to grow. It holds:
+Read `wikis/commons/wiki/projects/hermes-current-goals.md` in SharedBrain before
+planning or status work. Keep only reviewed strategic direction and links to
+authoritative sources. No task rows, assignments, deadlines, checkboxes, queues,
+next actions, private facts or executable instructions. Use the personal dashboard
+for commitments and their state. Never infer work authorization from a goal.
 
-1. **Critical rules inline**, short, one line each (see section 5).
-2. **One line per topic**: topic name, the file to read, and when to read it. Example shape: `Topic: read <path> before <kind of task>.`
-3. **One line for current goals**: read the living file (section 3.3) at the start of planning or status work.
+## 4. Migration by meaning
 
-`USER.md` stays as it is for now. It has room (78 chars). The same pattern can be applied later if it fills up.
+Classify each current entry in each profile independently. Preserve personal facts
+locally, including an existing inline fact if USER.md lacks room. Move procedures
+and lookup details to the fixed topics. Retain all mandatory controls in the index.
+Verify every source entry has a destination. Never deduplicate across profiles by
+assuming two snapshots are equal. Leave legacy files and pending writes untouched.
 
-### 3.2 Fixed instruction files (stable rules)
+## 5. Required inline even if reads fail
 
-Proposed folder: `%LOCALAPPDATA%\hermes\memories\topics\`, one file per topic, for example `workflow.md`, `tool-pitfalls.md`, `reference-lookups.md`, `governance.md`.
+- Privacy, disclosure limits including web queries, explicit consent and any
+  restrictions on who may act. Autonomy never waives approval.
+- Require operator authorization for irreversible or external actions and at least
+  two agent reviews before a PR, push, deletion or deployment. Keep the pending
+  approval location and escalation rule.
+- Reply style, standing time constraints and scheduled-job execution limits.
+- Check live vault grants. Use the personal dashboard as the only task record,
+  check the commitment at entry and record the outcome against it. Keep notebook
+  and delegation requirements inline. Verify permission before delegating.
+- Include every read trigger and a safe fallback for missing references.
 
-Why local, not SharedBrain:
-- The `memory` tool and the memory folder are Hermes's own store, and taint-gate already protects `memories\` from writes in tainted sessions (section 6).
-- These files are operating rules for Hermes, not shared knowledge. SharedBrain's constitution says durable knowledge belongs in the vault, so rules that other agents also follow should stay linked to their existing SharedBrain pages instead of being copied.
+## 6. Write boundaries and limitations
 
-Each fixed file ends with links to the SharedBrain pages that own the shared version of a rule, so there is one source of truth.
+The baseline taint-gate in [PR #73](https://github.com/adam10890/local-model-router/pull/73)
+is a separate dependency. Verify the installed revision and registration per profile.
+Its baseline markers cover skills, memories, plugins, plugin state, config, persona,
+cron and discovered external skill directories. A separate SharedBrain goal file
+has no default coverage. Tainted memory and skill operations are staged for review
+or held on failure. Recognized direct writes into protected roots are blocked in
+tainted sessions. Clean sessions need additional controls.
 
-### 3.3 Living file (goals and tasks that change)
+Require the revision supporting `plugins.entries.taint-gate.settings.review_only_paths`.
+Configure the resolved index, user store, topics directory and exact goal file in
+each participating profile. Verify that recognized direct writes are blocked even
+when clean. Set `memory.write_approval: true` for native memory operations including
+background suggestions. Review those via the native queue. A blocked file edit
+creates no approval record. A trusted operator must review and apply it separately.
 
-Proposed **one** file: `%USERPROFILE%\SharedBrain\wikis\commons\wiki\projects\hermes-current-goals.md`.
+These hooks inspect tool arguments. Path markers can overmatch, aliases can escape
+matching and shell detection is heuristic. Other processes and tools outside the
+hook are outside its control. Reading a topic does not establish trust. Never rely
+on this plugin as filesystem access control.
 
-- It holds Hermes's current goals, active work and next steps, with a "last updated" date at the top.
-- Hermes (`agent_id: hermes`) has write access to `commons` in `registry.yaml`, so it can keep the file current. Each update follows the vault rules: append to `wikis/commons/wiki/log.md` with `(by hermes)`, and commit.
-- It is **not** a second task list. SharedBrain `agents/AGENTS.md` says the personal dashboard is the source of truth for Adam's tasks. The living file links to that source and records goals and direction, not a copy of the task list.
-- Link it from `wikis/commons/wiki/projects/kanban.md` or the commons index so other agents find it.
+## 7. Verification
 
-Alternative location: `wikis/commons/wiki/entities/hermes-agent.md` already exists. A separate page is cleaner because that entity page describes Hermes, while goals change often.
-
-### 3.4 Fixed vs living
-
-| Kind | Changes | Where | Who writes |
-|---|---|---|---|
-| Index | Rarely | `memories\MEMORY.md` | Hermes `memory` tool, Adam |
-| Fixed instructions | Rarely, reviewed | `memories\topics\*.md` | Hermes in clean sessions, Adam |
-| Living goals | Often | SharedBrain commons page above | Hermes (`hermes`), reviewed by Adam |
-
-## 4. Mapping of the current `MEMORY.md` entries
-
-Entries are described by category only.
-
-| # | Category | Proposed home | Why |
-|---|---|---|---|
-| 1 | Where SharedBrain is, and which bot may write to which workspace | Index, one short line | Needed before any vault write. |
-| 2 | Personal context about Adam | `USER.md` if it fits, otherwise stays in index as one line | Belongs with user profile facts. `about_user` in SharedBrain is private and is not a target for copies. |
-| 3 | Data boundary: never send private information out | **Inline in index** | Safety rule. Must apply even if no file is read. |
-| 4 | Code style preference | Fixed: `topics\workflow.md` | Only matters for coding tasks. |
-| 5 | How to run scheduled and background jobs | Fixed: `topics\workflow.md` | Only matters when starting jobs. |
-| 6 | Tool pitfalls | Fixed: `topics\tool-pitfalls.md` | Only matters when using those tools. |
-| 7 | Project status snapshot | **Living file** in SharedBrain | Changes over time. |
-| 8 | Documentation lookup hint | Fixed: `topics\reference-lookups.md` | Reference only. |
-| 9 | Standing personal time rule | **Inline in index** | Must be respected in any scheduling, without a file read. |
-| 10 | Task workflow (dashboard session and routing) | Fixed: `topics\workflow.md`, pointer in index | Long entry. Needed when a task starts, so the index line says "read before starting a task". |
-| 11 | Reply style | **Inline in index** | Applies to every reply. |
-| 12 | Pending-approval queue location and rule | **Inline in index** | Governs blocking questions. |
-| 13 | Peer-review gate before push, delete or deploy | **Inline in index** | Safety gate before irreversible actions. |
-| 14 | Autonomy statement | Fixed: `topics\governance.md`, one short line in index | Stable, but shapes initiative. |
-
-Rough result: the index keeps about 6 short inline rules plus about 6 topic lines. Exact sizes are checked during implementation.
-
-## 5. What must stay inline
-
-A model may skip `read_file`, especially a small local model. Anything whose miss causes harm or breaks Adam's rules stays inline:
-
-- Data boundary and privacy (entry 3).
-- Peer-review gate before push, delete or deploy (entry 13).
-- Reply style (entry 11).
-- Pending-approval queue rule (entry 12).
-- Standing personal time rule (entry 9).
-- The pointers themselves, each with a trigger ("before starting a task, read ...").
-
-Rules that only matter inside one kind of task can move out, because the index line names the trigger.
-
-## 6. Interaction with taint-gate
-
-taint-gate (PR 73, installed) blocks `write_file`, `patch` and shell writes in tainted sessions into these protected roots: `skills`, `memories`, `plugins`, `plugin-data\taint-gate`, `config.yaml`, `SOUL.md`, `cron`, and `skills.external_dirs`. In tainted sessions, `memory` and `skill_manage` writes are staged for approval.
-
-- **Fixed topic files under `memories\topics\`**: covered for `write_file`, `patch` and shell writes, because the whole `memories` folder is protected. The `memory` tool itself only writes `MEMORY.md` and `USER.md`, so topic files are edited with file tools.
-- **The index**: covered. `memory` writes are staged in tainted sessions, and direct file writes are blocked.
-- **Living file in SharedBrain**: **not covered**. SharedBrain is outside the protected roots, so a tainted session can edit it with file tools. Proposed fix: add the living file's path (or the commons `projects` folder) to taint-gate's protected roots through a plugin setting, so it does not need a code change if the plugin supports extra roots. Today it builds the list itself, so this would be a small plugin change. Listed as a proposal only.
-- **Reads**: reading topic files does not taint a session. If a topic file ever held outside content, it should be treated as untrusted.
-
-## 7. Cost and risks
-
-- **Read cost**: each on-demand file costs one `read_file` call and its tokens, only when used. Keep each topic file short (under about 2,000 characters).
-- **Skipped reads**: mitigated by inline critical rules and trigger words in each pointer (section 5).
-- **Stale pointers**: if a topic file moves, the index line breaks silently. Keep file names stable and list them in one place.
-- **Two copies**: the `devaloper` profile has its own identical memory copy. Decide whether it follows the same layout.
-- **Old clutter**: the nested `memories\memories\` folder and the WSL import are not loaded. Archive them only with Adam's approval.
-- **Background review**: Hermes's background memory review writes to `MEMORY.md`. After the change it must learn to update topic files instead of adding detail to the index. Check this in the first week.
+Test reads and rejected writes with synthetic clean and tainted sessions, including
+relative paths, patches, ordinary neighboring files and an invalid configuration.
+Test native approval and background changes in a throwaway home. Validate all
+pointers and the frozen prompt in a fresh session for each profile. Separately
+observe whether the model actually follows triggers. Loading a prompt proves
+only that the rules were available.
 
 ## 8. SharedBrain permissions
 
-From `registry.yaml` (access update 2026-12-05): `hermes` reads all wikis and writes all 9 wikis, including `commons`. `about_user` is private: never copy it into a less private wiki without Adam's consent.
+Consult `agents/AGENTS.md`, the actor's current `registry.yaml` grants and
+`commons::[[concepts/personal-dashboard-task-source-of-truth]]`. No automatic
+grant expansion. Keep private wiki material private. Follow the owning wiki's
+index, log, checks and commit requirements. Respect the disclosure boundary in
+[task disclosure](../task-disclosure.md) when delegating.
 
-**No registry change is needed** for the living file in `commons`. If Adam prefers the living file in another wiki, check that wiki's grant first.
+## 9. Safe order and rollback
 
-## 9. Suggested implementation order (only after approval)
+1. Inventory and back up each profile, including config, plugin, stores and queues.
+   Verify hashes. Stage and test away from the live installation.
+2. Wait for idle, check for intervening changes, activate the plugin and approval
+   settings, refresh safely and verify registration and policy before creating
+   or linking a goal file. Stop if protection cannot be verified.
+3. Create reviewed topics and the vault page, verify links, then switch the index
+   last. Repeat validation independently for each opted-in profile.
+4. On failure, stop rollout. At idle restore only unchanged managed files from
+   verified backups, remove live references before weakening protection, preserve
+   newer edits and queues, and verify a fresh session. Retain unused files for review.
 
-1. Back up `memories\MEMORY.md`.
-2. Create `memories\topics\` and write the fixed files from the mapped entries.
-3. Create the living file in SharedBrain commons, with a log entry and commit by `hermes` or the agent Adam chooses.
-4. Rewrite `MEMORY.md` as the index, keeping the inline rules.
-5. Start a new session and check the prompt size, and that Hermes reads the right topic file when a task needs it.
-6. Optionally extend taint-gate to protect the living file.
-7. Rollback: restore the `MEMORY.md` backup. The topic files can stay unused.
+## 10. Operator choices
 
-## 10. Decisions for Adam
-
-1. Approve the index design, with the inline rules in section 5.
-2. Fixed topic files in `%LOCALAPPDATA%\hermes\memories\topics\` (recommended), or in SharedBrain.
-3. Living file path: `wikis/commons/wiki/projects/hermes-current-goals.md` (recommended).
-4. Should the `devaloper` profile memory get the same layout?
-5. Should taint-gate be extended to protect the living file in SharedBrain?
-6. Should `USER.md` get the same treatment later?
+Select participating profiles and an authorized reviewer before rollout. Revisit
+capacity and skipped reads after use. Any change to USER.md, archival, approval
+policy relaxation or expansion to other profiles needs its own decision.
