@@ -6,6 +6,8 @@ All notable changes to this project are documented here.
 
 ### Security
 
+- The optional Hermes taint-gate plugin can hold direct writes to reviewed files in clean and tainted sessions. Configure repository prefixes and scheduled job IDs locally.
+
 - The repository is public, so tracked files must not carry personal or
   machine-local data. `tests/test_repo_hygiene.py` fails on a real Windows
   user path, a personal email, a phone number, a WhatsApp ID, a LAN address,

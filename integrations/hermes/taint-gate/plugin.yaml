@@ -1,6 +1,6 @@
 name: taint-gate
-version: 0.1.0
-description: "Write approval only where it matters: memory and skill writes are staged for approval in sessions that touched untrusted content (Moltbook, non-allowlisted sites, web search, Downloads). Clean sessions write freely."
-author: Adam Frantz
+version: 0.2.0
+description: "Write approval only where it matters: memory and skill writes are staged for approval in sessions that touched untrusted content (Moltbook, non-allowlisted sites, web search, Downloads). Review-only destinations also hold direct writes in clean sessions."
+author: Imperium contributors
 provides_hooks:
   - pre_tool_call

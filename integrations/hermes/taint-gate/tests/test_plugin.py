@@ -77,7 +77,7 @@ def call(p, tool, args, sid="S1"):
     return p.on_pre_tool_call(tool_name=tool, args=args, session_id=sid, task_id="t")
 
 
-MEM = {"target": "memory", "operations": [{"action": "add", "content": "Adam likes tea"}]}
+MEM = {"target": "memory", "operations": [{"action": "add", "content": "the operator likes tea"}]}
 
 
 def test_clean_session_writes_freely(plugin):
@@ -101,13 +101,13 @@ def test_tainted_session_stages_memory_in_hermes_shape_and_dedupes(plugin):
 
 def test_tainted_session_stages_skills_and_blocks_direct_writes(plugin):
     call(plugin, "terminal", {"command": "curl https://www.moltbook.com/api/v1/feed"})
-    out = call(plugin, "skill_manage", {"action": "patch", "name": "kubutz", "old_string": "a", "new_string": "b"})
+    out = call(plugin, "skill_manage", {"action": "patch", "name": "sample", "old_string": "a", "new_string": "b"})
     assert out["action"] == "block"
-    assert plugin.wa.records["p1"]["payload"] == {"action": "patch", "name": "kubutz", "old_string": "a", "new_string": "b"}
+    assert plugin.wa.records["p1"]["payload"] == {"action": "patch", "name": "sample", "old_string": "a", "new_string": "b"}
     ops = {"operations": [{"action": "create", "name": "evil", "content": "---"}]}
     call(plugin, "skill_manage", ops)
     assert plugin.wa.records["p2"]["payload"] == {"action": "batch", "operations": ops["operations"]}
-    blocked = call(plugin, "write_file", {"path": str(plugin.home / "skills" / "kubutz" / "SKILL.md"), "content": "x"})
+    blocked = call(plugin, "write_file", {"path": str(plugin.home / "skills" / "sample" / "SKILL.md"), "content": "x"})
     assert blocked["action"] == "block" and "BLOCKED" in blocked["message"]
     shell = call(plugin, "terminal", {"command": f"Set-Content {plugin.home}/memories/MEMORY.md 'x'"})
     assert shell["action"] == "block"
@@ -136,7 +136,8 @@ def test_fail_safe_paths(plugin):
 
 
 def test_cron_job_and_subagent_lineage(plugin):
-    assert call(plugin, "memory", MEM, sid="cron_978d9adcc90f_20261213_090000")["action"] == "block"
+    plugin._ctx.get_config = lambda k, d=None: ["0123456789ab"] if k == "untrusted_cron_jobs" else d
+    assert call(plugin, "memory", MEM, sid="cron_0123456789ab_20261213_090000")["action"] == "block"
     assert call(plugin, "memory", MEM, sid="cron_aaaaaaaaaaaa_20261213_090000") is None
     con = sqlite3.connect(plugin.home / "state.db")
     con.execute("create table sessions (id text primary key, parent_session_id text)")
@@ -157,3 +158,27 @@ def test_taint_command(plugin):
     assert call(plugin, "memory", MEM) is None
     events = [json.loads(l)["event"] for l in (plugin.home / "plugin-data" / "taint-gate" / "events.jsonl").read_text().splitlines()]
     assert events[:1] == ["taint"] and "clear" in events
+
+
+@pytest.mark.parametrize("tainted", [False, True])
+def test_review_only_paths(plugin, tainted):
+    paths = ["~/vault/projects/goals.md", "~/profile/memories/topics"]
+    plugin._ctx.get_config = lambda k, d=None: paths if k == "review_only_paths" else d
+    if tainted:
+        call(plugin, "web_search", {"query": "news"})
+    for path in ("projects/goals.md", "GOALS.md", r"C:\vault\projects\GOALS.md",
+                 "vault/projects/../projects/goals.md", "memories/topics/guide.md", "topics/guide.md"):
+        assert call(plugin, "read_file", {"path": path}) is None
+        assert call(plugin, "write_file", {"path": path})["action"] == "block"
+        assert call(plugin, "patch", {"file_path": path})["action"] == "block"
+    assert call(plugin, "patch", {"patch": "*** Update File: projects/goals.md\n@@\n-a\n+b"})["action"] == "block"
+    assert call(plugin, "terminal", {"command": 'Set-Content "projects/goals.md" hello'})["action"] == "block"
+    assert call(plugin, "terminal", {"command": "cat projects/goals.md"}) is None
+    assert call(plugin, "write_file", {"path": "projects/goals.md.bak"}) is None
+    assert not plugin.wa.records
+
+
+def test_invalid_review_paths_hold_writes(plugin):
+    plugin._ctx.get_config = lambda k, d=None: "bad" if k == "review_only_paths" else d
+    assert call(plugin, "write_file", {"path": "goals.md"})["action"] == "block"
+    assert call(plugin, "read_file", {"path": "goals.md"}) is None

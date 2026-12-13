@@ -99,10 +99,10 @@ def stage(kind: str, args: dict, reason: str, seen: dict) -> tuple:
 
 
 def _staged_text(subsystem: str, pending_id: str, reason: str, review: str, repeat: bool = False) -> str:
-    return (f"{'ALREADY STAGED' if repeat else 'STAGED'} for Adam's approval (taint-gate), pending id "
+    return (f"{'ALREADY STAGED' if repeat else 'STAGED'} for the operator's approval (taint-gate), pending id "
             f"{pending_id}: this session read untrusted content ({reason}), so {subsystem} writes wait for "
             f"review. Nothing was saved yet. Do not retry it or write it another way. In your reply, tell "
-            f"Adam in one short line that a {subsystem} change is waiting ({review}, then "
+            f"the operator in one short line that a {subsystem} change is waiting ({review}, then "
             f"/{subsystem} approve {pending_id}).")
 
 
@@ -110,6 +110,6 @@ def held_text(kind: str, reason: str) -> str:
     if kind in ("file", "shell"):
         return (f"BLOCKED (taint-gate): this session read untrusted content ({reason}). Direct writes to "
                 f"skills, memory or Hermes control files are not allowed here. Use skill_manage or memory "
-                f"instead; those are staged for Adam's approval.")
+                f"instead; those are staged for the operator's approval.")
     return (f"BLOCKED (taint-gate): this session read untrusted content ({reason}) and the {kind} write "
-            f"could not be staged, so it was not saved. Tell Adam in one line.")
+            f"could not be staged, so it was not saved. Tell the operator in one line.")

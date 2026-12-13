@@ -1,10 +1,10 @@
 """taint-gate: per-session write approval for Hermes.
 
 Sessions that touched untrusted content (Moltbook, non-allowlisted sites, web search, the Moltbook
-skills or cron job, files from Downloads) get their memory and skill writes staged into Hermes' own
+skills or a configured cron job, files from Downloads) get their memory and skill writes staged into Hermes' own
 pending store (review with /memory pending, /skills pending). Direct write_file/patch/shell writes
-into skills, memory or Hermes control files are blocked in those sessions. Clean sessions write freely,
-so memory.write_approval / skills.write_approval can stay false.
+into skills, memory or Hermes control files are blocked in those sessions. Review-only paths also block recognized
+direct edits in clean sessions. Native approval settings remain independent.
 
 Hooks: pre_tool_call (taint detection + gating; also fires for the background-review fork, which
 shares its parent's session_id, and for tool_call-bridged tools). Command: /taint [status|list|clear].
@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import gate
 from .store import TaintStore
-from .taint import Policy, cron_job_of, detect, write_kind
+from .taint import FILE_WRITE_TOOLS, SHELL_TOOLS, SHELL_WRITE_RE, Policy, cron_job_of, detect, write_kind
 
 logger = logging.getLogger(__name__)
 PLUGIN = "taint-gate"
@@ -84,6 +84,8 @@ def on_pre_tool_call(tool_name: str = "", args=None, session_id: str = "", **_):
         kind = write_kind(tool_name, args, policy)
         if kind is None:
             return None
+        if kind == "review":
+            return {"action": "block", "message": "Review-only path. Propose the change for operator review. No file was written."}
         reason = store.tainted_by(session_id, policy.untrusted_cron_jobs, cron_job_of)
         if reason is None:
             return None
@@ -107,6 +109,10 @@ def on_pre_tool_call(tool_name: str = "", args=None, session_id: str = "", **_):
         logger.warning("taint-gate: error (%s) on %s", type(exc).__name__, tool_name)
         if tool_name in ("memory", "skill_manage"):
             return {"action": "block", "message": gate.held_text(tool_name, f"taint-gate error {type(exc).__name__}")}
+        if tool_name in FILE_WRITE_TOOLS or (
+            tool_name in SHELL_TOOLS and SHELL_WRITE_RE.search(str(args))
+        ):
+            return {"action": "block", "message": "Write held because the policy could not be checked."}
         return None
 
 
@@ -124,7 +130,7 @@ def on_taint_command(raw_args: str = "", session_id: str = "", **_) -> str:
     if sub == "clear":
         if not session_id:
             return "taint-gate: no session id here, nothing cleared."
-        return ("taint-gate: this session is clean again; memory and skill writes go through."
+        return ("taint-gate: this session is clean again; native approvals and review-only paths still apply."
                 if store.clear(session_id) else "taint-gate: this session was not tainted.")
     reason = store.tainted_by(session_id, _policy().untrusted_cron_jobs, cron_job_of)
     pending = ""
@@ -134,7 +140,7 @@ def on_taint_command(raw_args: str = "", session_id: str = "", **_) -> str:
     except Exception:
         pass
     if reason is None:
-        return "taint-gate: this session is clean; memory and skill writes go through." + pending
+        return "taint-gate: this session is clean; native approvals and review-only paths still apply." + pending
     rec = store.get(session_id) or {}
     why = ", ".join(rec.get("reasons", [])) or reason
     return (f"taint-gate: this session is TAINTED ({why}). Memory and skill writes are staged for approval."

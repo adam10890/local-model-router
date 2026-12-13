@@ -1,8 +1,8 @@
 """Pure taint detection and write classification (no Hermes imports, unit-testable).
 
-A session is *tainted* once any tool call in it pulls in content Adam did not write: web search,
-pages or URLs outside the allowlist, Moltbook (always), the Moltbook skills, the moltbook-digest
-cron job, files from untrusted folders (Downloads). In a tainted session, writes that persist into
+A session is *tainted* once any tool call in it pulls in content the operator did not write: web search,
+pages or URLs outside the allowlist, Moltbook (always), the Moltbook skills, configured
+cron jobs, files from untrusted folders (Downloads). In a tainted session, writes that persist into
 future sessions (memory, skills, Hermes control files) are staged or blocked by the plugin.
 """
 
@@ -16,13 +16,9 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 from urllib.parse import urlsplit
 
-DEFAULT_ALLOWLIST = (
-    "localhost", "127.0.0.1", "::1",
-    "github.com/adam10890", "api.github.com/repos/adam10890", "raw.githubusercontent.com/adam10890",
-    "codeload.github.com/adam10890", "github.com/Kubutz-os", "api.github.com/repos/Kubutz-os",
-)
+DEFAULT_ALLOWLIST = ("localhost", "127.0.0.1", "::1")
 DEFAULT_UNTRUSTED_SKILLS = ("agent-platform-onboarding", "agent-security-defense")
-DEFAULT_UNTRUSTED_CRON_JOBS = ("978d9adcc90f",)  # moltbook-digest
+DEFAULT_UNTRUSTED_CRON_JOBS = ()
 DEFAULT_UNTRUSTED_DIRS = ("~/Downloads",)
 ALWAYS_UNTRUSTED = ("moltbook",)  # substring anywhere in a call's arguments; never allowlistable
 
@@ -60,6 +56,7 @@ class Policy:
     taint_on_delegate: bool = True
     trust_private_networks: bool = True
     protected_roots: tuple = field(default_factory=tuple)
+    review_only_paths: tuple = ()
 
     @classmethod
     def from_settings(cls, get, protected_roots: Iterable[str] = ()) -> "Policy":
@@ -71,6 +68,11 @@ class Policy:
         def flag(key, default):
             value = get(key, None)
             return value if isinstance(value, bool) else default
+        review_paths = get("review_only_paths", [])
+        if not isinstance(review_paths, (list, tuple)) or any(
+            not isinstance(path, str) or not norm_path(path.strip()) or path.strip() in (".", "..") for path in review_paths
+        ):
+            raise ValueError("review_only_paths must be a list of non-empty paths")
         return cls(
             allowlist=tup("allowlist", DEFAULT_ALLOWLIST),
             untrusted_skills=tup("untrusted_skills", DEFAULT_UNTRUSTED_SKILLS),
@@ -81,6 +83,7 @@ class Policy:
             taint_on_delegate=flag("taint_on_delegate", True),
             trust_private_networks=flag("trust_private_networks", True),
             protected_roots=tuple(protected_roots),
+            review_only_paths=tuple(p.strip() for p in review_paths),
         )
 
 
@@ -232,7 +235,7 @@ def _markers(roots: Iterable[str]) -> list:
 
 def write_kind(tool_name: str, args: Any, policy: Policy) -> Optional[str]:
     """What persistent write this call makes: 'memory', 'skills', 'file' (write_file/patch into a
-    protected root) or 'shell' (a command that writes into a protected root); None otherwise."""
+    protected root) or 'shell' for a protected root, 'review' for an always-held destination; None otherwise."""
     args = args if isinstance(args, dict) else {}
     name = str(tool_name or "")
     if name == "memory":
@@ -241,14 +244,33 @@ def write_kind(tool_name: str, args: Any, policy: Policy) -> Optional[str]:
         if args.get("operations") is not None or str(args.get("action") or "") in SKILL_ACTIONS:
             return "skills"
         return None
-    markers = _markers(policy.protected_roots)
-    if not markers:
+    if name not in FILE_WRITE_TOOLS and name not in SHELL_TOOLS:
         return None
     if name in FILE_WRITE_TOOLS:
-        target = norm_path(str(args.get("path") or args.get("file_path") or ""))
-        return "file" if target and any(m in target for m in markers) else None
-    if name in SHELL_TOOLS:
+        # Multi-file patches can carry paths in the diff instead of a path argument.
+        targets = [str(args.get(k) or "") for k in ("path", "file_path")]
+        if name == "patch":
+            targets.extend(re.findall(
+                r"(?m)^\*{3} (?:Add File|Update File|Delete File|Move to):\s*(.+)$",
+                str(args.get("patch") or args.get("input") or ""),
+            ))
+        direct = [norm_path(os.path.normpath(t.strip().replace("\\", "/"))) for t in targets if t.strip()]
+        text = "\n".join(direct)
+        kind = "file"
+    else:
         text = " ".join(_strings(args)).replace("\\", "/").lower()
-        if any(m in text for m in markers) and SHELL_WRITE_RE.search(text):
-            return "shell"
+        if not SHELL_WRITE_RE.search(text):
+            return None
+        direct = []
+        kind = "shell"
+    # A review-only target cannot be edited through file tools even in a clean session.
+    # Match a path component boundary, including workspace-relative paths.
+    for marker in _markers(policy.review_only_paths):
+        if re.search(r"(?:^|[/\s'\"])" + re.escape(marker) + r"(?=$|[/\s'\";])", text):
+            return "review"
+        leaf = marker.rsplit("/", 1)[-1]
+        if any(t == leaf or t.startswith(leaf + "/") for t in direct):
+            return "review"
+    if any(m in text for m in _markers(policy.protected_roots)):
+        return kind
     return None
