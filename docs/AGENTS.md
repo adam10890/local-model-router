@@ -6,6 +6,9 @@ Durable documentation for operators, contributors, and coding agents.
 
 ## Ownership
 
+- `proposals/hermes-memory-layout.md` describes proposed memory boundaries only.
+  Keep actual profile data and live rollout evidence private.
+
 - `../GOALS.md` owns product outcomes and 1.0 beta exit gates; docs must not
   contradict that contract.
 - `1.0-beta-evidence.md` owns Pass/Partial/Fail/Unknown records for beta
