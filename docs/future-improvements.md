@@ -64,6 +64,11 @@ invisible to the routing decision.
 - **Folds in:**
   - Complexity-based tiering and per-app token budgets (Archon-inspired): the
     same ranking seam, `rank_candidates`, and the same per-app accounting.
+  - Real prefix reuse from llama.cpp's `cache_n` timing, and a load term that
+    breaks ranking ties (Moltbook scan, 2026-12-13). Imperium already routes
+    once per request and never cascades on a reply, so this is the only part of
+    "decide the route once" that is still open. Detail:
+    [`proposals/router-hardening-2026-12.md`](proposals/router-hardening-2026-12.md).
 
 ### Q3 — Herdr-inspired reliability slices
 
@@ -184,6 +189,21 @@ owns renderer attempts, and Imperium owns admission and GPU ownership.
   a synthetic task that Imperium triggers the check, Hermes loads the intended
   AGENTS.md and resumes the eligible step once across a repeated readiness notice.
   Review ADRs 0004, 0010 and 0015 before enabling automatic changes.
+
+### Q9 — Router hardening from the Moltbook scan
+
+Four recommendations were checked against the code, 14 days of the request log
+and a real tokenizer. Three survive: per-slot speed that admission can read and
+shadow gates before any enforcement (ADR-0030), logged and calibrated prompt
+token estimates with exact counts near a limit (ADR-0029), and a replay before
+any shortest-job-first ordering (ADR-0031). The fourth, route once, is already
+how Imperium works and is folded into Q2.
+
+- **Detail:** [`proposals/router-hardening-2026-12.md`](proposals/router-hardening-2026-12.md)
+- **Status:** queued — all three ADRs are Proposed; start with ADR-0030
+- **Slug:** `router-hardening`
+- **Folds in:** the `GET /fleet/capacity` contention counters that Q1 would
+  export (queue wait by class, KV used over pool).
 
 ## Open questions
 
