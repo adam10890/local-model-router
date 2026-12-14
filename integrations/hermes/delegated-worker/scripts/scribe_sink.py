@@ -104,7 +104,7 @@ def section_entries(data, section):
     return out
 
 
-def init_work_page(session_name, commitment_id, goal, facts, steps):
+def init_work_page(session_name, commitment_id, goal, facts, steps, *, restart=False):
     check_name(session_name)
     created, _ = pnp("session", "create", session_name, "--template", "agent-loop")
     if not created and not pnp("session", "status", session_name)[0]:
@@ -115,11 +115,13 @@ def init_work_page(session_name, commitment_id, goal, facts, steps):
     if not pnp_update(session_name, "notes", note):
         raise RuntimeError("pnp notes write failed")
     for s in steps:
-        pnp_update(
+        if not pnp_update(
             session_name,
             "execution_log",
             json.dumps({"step_id": s, "status": "pending"}),
-        )
+            force=restart,
+        ):
+            raise RuntimeError("pnp step unavailable or already terminal")
     return {"ok": True, "session": session_name, "created": created}
 
 
@@ -220,8 +222,10 @@ def record_worker_outcome(
         session_name,
         "execution_log",
         json.dumps({"step_id": step_id, "status": log_status}),
-        force=True,
     )
+    if not log_ok:
+        return {"ok": False, "execution_log_ok": False, "findings_ok": False,
+                "backtrack_ok": False, "scribe_used": False}
     arts = ", ".join(artifacts) if artifacts else "none"
     findings_ok = pnp_update(
         session_name,

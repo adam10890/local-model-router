@@ -35,3 +35,4 @@
 | 0029 | [Count prompt tokens exactly at the edges and calibrate elsewhere](0029-count-prompt-tokens-exactly-at-the-edges.md) | Proposed Amends [0025](0025-live-capacity-admission.md) | 2026-12-13 |
 | 0030 | [Run admission speed gates in shadow first](0030-run-admission-speed-gates-in-shadow-first.md) | Proposed Amends [0025](0025-live-capacity-admission.md) | 2026-12-13 |
 | 0031 | [Order waiting requests by predicted work only after a replay shows a gain](0031-order-waiting-requests-by-predicted-work-after-replay.md) | Proposed Amends [0025](0025-live-capacity-admission.md) | 2026-12-13 |
+| 0032 | [Require measured end-to-end gains before automatic Pi fanout](0032-require-measured-end-to-end-gains-before-automatic-pi-fanout.md) | Proposed | 2026-12-14 |

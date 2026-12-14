@@ -24,8 +24,10 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import fanout_lease  # noqa: E402
+import handoff_policy as policy  # noqa: E402
 import pi_rpc  # noqa: E402
 import worker_dispatch  # noqa: E402
+from scripts import record_handoff_pair as intake  # noqa: E402
 from local_model_router.helpers.stale_heartbeat import is_stale
 from local_model_router.service import swarm_gate
 
@@ -643,6 +645,9 @@ def test_pi_text_and_blocked_detection(tmp_path, monkeypatch):
         capacity=_admit(),
     )
     assert result["workers"][0]["status"] == "blocked"
+    times = result["timings_ms"]
+    assert all(v >= 0 for v in times.values())
+    assert sum(v for k, v in times.items() if k != "total") == pytest.approx(times["total"])
 
 
 def test_lease_helpers_outside_the_repo_and_small_guards(tmp_path, monkeypatch):
@@ -782,3 +787,144 @@ def test_lease_helpers_outside_the_repo_and_small_guards(tmp_path, monkeypatch):
     worker_dispatch.queue_control("g", "m", "steer", "two", jobs_root=tmp_path)
     assert pi_rpc._take_message(member / "steer.jsonl") == "one"
     assert pi_rpc._take_message(member / "steer.jsonl") == "two"
+
+
+def test_settled_worker_exits_after_stdin_closes(tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_PI_WAIT_EOF", "1")
+    monkeypatch.setenv("FAKE_PI_TEXT", "complete")
+    code, text = pi_rpc.run_prompt(
+        [sys.executable, str(FAKE_PI)], os.environ.copy(), tmp_path, "work", timeout=10
+    )
+    assert (code, text) == (0, "complete")
+
+
+def test_reservation_error_survives_cleanup_before_timings(tmp_path, monkeypatch):
+    _pnp(monkeypatch, tmp_path)
+    failure = worker_dispatch.FanoutError("reserve_failed", "fixture reservation failed")
+    releases = []
+
+    def fail_reserve(*_):
+        raise failure
+
+    with pytest.raises(worker_dispatch.FanoutError) as caught:
+        worker_dispatch.run_fanout(
+            "job", ["page"], jobs_root=tmp_path / "jobs", refresh_s=0,
+            reserve=fail_reserve, release=lambda *args: releases.append(args),
+            spawn=lambda *_: pytest.fail("unexpected launch"), capacity=_admit(),
+        )
+    assert caught.value is failure
+    assert releases == [("job", "page")]
+
+
+def test_fanout_elapsed_partitions_wall_time_including_release(tmp_path, monkeypatch):
+    _pnp(monkeypatch, tmp_path)
+    # Clock calls are deliberately non-uniform. Setup includes the notebook
+    # as a nested operation, and worker time overlaps parallel time.
+    moments = iter([0, 2, 5, 7, 18, 22, 23, 36, 40, 42, 49])
+    monkeypatch.setattr(worker_dispatch.time, "perf_counter_ns", lambda: next(moments) * 10**6)
+    result = worker_dispatch.run_fanout(
+        "job", ["page"], jobs_root=tmp_path / "jobs", refresh_s=0,
+        reserve=lambda *_: {"context_budget": 1000, "n_eff": 1},
+        release=lambda *_: None, spawn=lambda *_: (1, "failed"),
+        capacity=_admit(),
+    )
+    assert not result["ok"]
+    assert result["timings_ms"] == {
+        "admission": 2, "reserve": 3, "notebook": 11, "prepare": 6,
+        "parallel": 20, "release": 7, "total": 49,
+    }
+    assert result["workers"][0]["work_ms"] == 13
+    assert result["workers"][0]["record_ms"] == 4
+
+
+def _pair_sample():
+    return dict(solo_ms=100, fanout_ms=70, solo_reply_ms=300, fanout_reply_ms=550,
+                at=100, **dict.fromkeys(policy.CHECKS, True))
+
+
+def test_handoff_policy_live_recomputation_and_expiry(tmp_path):
+    cfg = json.loads(policy.POLICY.read_text())
+    assert policy.evaluate(tmp_path, cfg, 101)["action"] == "solo"
+    for i in range(cfg["minimum_pairs"]):
+        intake.record(tmp_path, str(i), _pair_sample())
+    with pytest.raises(FileExistsError):
+        intake.record(tmp_path, "0", _pair_sample())
+    result = policy.evaluate(tmp_path, cfg, 101)
+    assert result["action"] == "review_required" and result["median_gain_pct"] == 30
+    intake.record(tmp_path, "bad", dict(_pair_sample(), recalled_after=False))
+    assert policy.evaluate(tmp_path, cfg, 101)["action"] == "solo"
+    assert policy.evaluate(tmp_path, cfg, 101 + cfg["max_age_days"] * 86400)["pairs"] == 0
+
+
+@pytest.mark.parametrize("changes", [{"fanout_ms": 180}, {"fanout_reply_ms": 4000},
+                                     {"overlap_observed": False}, {"answers_verified": False}])
+def test_handoff_rejects_slow_or_incorrect(tmp_path, changes):
+    cfg = json.loads(policy.POLICY.read_text())
+    for i in range(cfg["minimum_pairs"]):
+        intake.record(tmp_path, str(i), dict(_pair_sample(), **changes))
+    assert policy.evaluate(tmp_path, cfg, 101)["action"] == "solo"
+
+
+def test_handoff_does_not_accept_prompts_or_fake_times(tmp_path):
+    for changes in ({"prompt": "sample"}, {"at": True}, {"fanout_ms": float("nan")},
+                    {"solo_ms": -3}, {"answers_verified": 1}):
+        with pytest.raises(ValueError):
+            intake.record(tmp_path, "x", dict(_pair_sample(), **changes))
+    assert not list(tmp_path.iterdir())
+
+
+def test_advice_checks_pin_capacity_and_model(tmp_path):
+    cfg = json.loads(policy.POLICY.read_text())
+    work = next(iter(cfg["workloads"]))
+    slot = {"model_path": "test", "reachable": True, "n_ctx": 100}
+    conn = {"name": "default", "model": "slot_chat"}
+    data = {
+        "/harnesses": {"harnesses": [{"harness_id": "pi", "connections": [conn]}]},
+        "/fleet/capacity": {"slots": {"slot_chat": slot, "utility_cpu": dict(slot)},
+                            "context_budget": {"active_reservations": 0}},
+        "/health": {"version": "test"},
+        "/fleet/triggers": {"fanout_shifts_hermes": False},
+    }
+    folder = tmp_path / policy.cohort(cfg, "test", ["test", 100, "test", 100], work)
+    for i in range(cfg["minimum_pairs"]):
+        intake.record(folder, str(i), dict(_pair_sample(), at=time.time()))
+
+    def run(capacity=True):
+        return policy.advise(work, tmp_path, data.__getitem__, lambda *_: (capacity,))["action"]
+
+    assert run() == "review_required"
+    assert run(False) == "solo"
+    slot["model_path"] = "different"
+    assert run() == "solo"
+    slot["model_path"] = "test"
+    conn["model"] = "utility_cpu"
+    assert run() == "solo"
+    conn["model"] = "slot_chat"
+    (folder / "invalid.json").write_text("{")
+    assert run() == "solo"
+
+
+def test_worker_cannot_record_or_authorize_its_own_pairs(tmp_path):
+    with pytest.raises(SystemExit) as err:
+        worker_dispatch.build_parser().parse_args(["record-pair"])
+    assert err.value.code == 2
+    assert not hasattr(worker_dispatch, "cmd_record_pair")
+    assert not hasattr(policy, "record")
+    cfg = json.loads(policy.POLICY.read_text())
+    for i in range(cfg["minimum_pairs"]):
+        intake.record(tmp_path, str(i), _pair_sample())
+    intake.record(tmp_path, "future", dict(_pair_sample(), at=110, recalled_after=False))
+    result = policy.evaluate(tmp_path, cfg, 101)
+    assert result["pairs"] == cfg["minimum_pairs"]
+    assert result["action"] == "review_required"
+    assert policy.evaluate(tmp_path, cfg, 111)["action"] == "solo"
+
+
+def test_intake_rejects_changed_cohort_before_writing(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(worker_dispatch, "_handoff_advice", lambda _: {"cohort": "new"})
+    monkeypatch.setattr(worker_dispatch, "jobs_dir", lambda: tmp_path / "jobs")
+    with pytest.raises(SystemExit) as err:
+        intake.main(["--workload", "extract-short", "--cohort", "old", "--pair-id", "trial"])
+    assert err.value.code == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "unverified_cohort"
+    assert not list(tmp_path.iterdir())

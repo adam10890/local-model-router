@@ -17,18 +17,16 @@ The rule that makes every agent read and pay this ledger lives in the root
 
 ### D1. Live Pi RPC fanout on Windows
 
-- **Windows recheck (shadow admission):** Two local workers produced text
-  but exited as failed. The RPC runner waits for process exit with stdin
-  still open after the settled event. Closing stdin first in an isolated
-  reproduction yielded two successful exits and the expected answers on
-  both notebook pages. The fix needs a separate worker change and tests.
-  Reuse, cancellation and steering remain unverified.
+- **Handoff timing recheck:** The EOF regression reproduced a failed exit
+  with a complete answer. After the fix, two live Pi workers exited cleanly
+  and recorded correct answers. Recheck against the PR #76 base with
+  the EOF fix and the D1 commands below. Verify the actual Pi pin before comparing
+  timings. A CPU pin can leave both workers competing with the foreground
+  model despite a GPU reservation. Live reuse, stop and steer remain open.
 
 - **Owed by:** PR #66 (`e33ed8e`), merged 2026-12-12 by Adam's decision.
-- **Why open:** fanout was verified only against fake Pi peers. The
-  `message_update` / `text_delta` / `agent_settled` records come from Pi's
-  `rpc.md`, not from a live run. The session had no Windows, no Pi, and no
-  fleet.
+- **Why open:** Group reuse, cancellation and steering still require a
+  live run alongside the verified normal completion path.
 - **Needs:** Windows, a running Imperium with the Pi harness, and `pi` on
   `PATH`.
 - **Check** (from the repo root):
@@ -129,8 +127,8 @@ The rule that makes every agent read and pay this ledger lives in the root
 - **Windows recheck (shadow admission):** The live router split the GPU
   budget across two workers, moved the foreground pin to CPU, returned a
   correct CPU response and restored solo GPU capacity and a correct reply.
-  The in-flight response did not meet the content assertion. Worker success
-  needed the isolated D1 change. The long-message and UI checks remain open.
+  The in-flight response did not meet the content assertion. The D1 change resolves the worker
+  exit failure in the tested path. The long-message and UI checks remain open.
 
 - **Owed by:** PR #70, merged 2026-12-12 by Adam's decision.
 - **Why open:** the pin move, the CPU context cap, and the restore after

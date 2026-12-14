@@ -57,7 +57,7 @@ def main(argv):
             prev = [e for e in entries if e.get("step_id") == entry["step_id"]]
             if prev:
                 last = prev[-1]["status"]
-                if last == entry["status"]:
+                if last == entry["status"] and "--force" not in rest:
                     out({"ok": False, "error": "duplicate_step"}, 1)
                 if last in TERMINAL and "--force" not in rest:
                     out({"ok": False, "error": "terminal_step_requires_force"}, 1)
