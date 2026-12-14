@@ -17,6 +17,13 @@ The rule that makes every agent read and pay this ledger lives in the root
 
 ### D1. Live Pi RPC fanout on Windows
 
+- **Windows recheck (shadow admission):** Two local workers produced text
+  but exited as failed. The RPC runner waits for process exit with stdin
+  still open after the settled event. Closing stdin first in an isolated
+  reproduction yielded two successful exits and the expected answers on
+  both notebook pages. The fix needs a separate worker change and tests.
+  Reuse, cancellation and steering remain unverified.
+
 - **Owed by:** PR #66 (`e33ed8e`), merged 2026-12-12 by Adam's decision.
 - **Why open:** fanout was verified only against fake Pi peers. The
   `message_update` / `text_delta` / `agent_settled` records come from Pi's
@@ -118,6 +125,12 @@ The rule that makes every agent read and pay this ledger lives in the root
      That warning means a private gateway API changed.
 
 ### D6. Live Hermes pin during a Pi fanout
+
+- **Windows recheck (shadow admission):** The live router split the GPU
+  budget across two workers, moved the foreground pin to CPU, returned a
+  correct CPU response and restored solo GPU capacity and a correct reply.
+  The in-flight response did not meet the content assertion. Worker success
+  needed the isolated D1 change. The long-message and UI checks remain open.
 
 - **Owed by:** PR #70, merged 2026-12-12 by Adam's decision.
 - **Why open:** the pin move, the CPU context cap, and the restore after

@@ -18,6 +18,7 @@ from local_model_router.service.capacity import (
     CapacityRequest,
     CapacityView,
     Ewma,
+    EwmaSeries,
     can_admit_parallel,
     choose_lane,
     context_budget,
@@ -366,11 +367,11 @@ def test_ewma_seeds_then_smooths_and_keys_by_concurrency():
     assert tracker.update(20) == 12
 
     monitor = _monitor([])
-    assert monitor.observe_decode(1, 40) == 40
-    assert monitor.observe_decode(2, 10) == 10
-    assert monitor.observe_decode(1, 50) == 42
-    assert monitor.decode.get(2) == 10
-    assert monitor.observe_prefill(1, 1000) == 1000
+    series = EwmaSeries()
+    assert series.update(1, 40) == 40
+    assert series.update(2, 10) == 10
+    assert series.update(1, 50) == 42
+    assert series.get(2) == 10
     assert monitor.observe_swap(40, at=10) == 40
     assert monitor.last_swap_at == 10
     assert monitor.observe_swap(60, at=20) == 44
@@ -770,8 +771,6 @@ def test_pick_local_books_kv_and_waits_for_outside_work():
             role="chat",
             model_path="m.gguf",
         )
-        monitor.observe_decode(1, 80)
-        monitor.observe_prefill(1, 4_000)
         pick = await monitor.pick_local(_req(priority="high"))
         assert pick.decision.reason == REASON_PARALLEL
         assert pick.hold_id is not None
@@ -822,6 +821,7 @@ def test_fleet_capacity_endpoint_reports_snapshot_and_reasons(tmp_path, monkeypa
             model_path="model.gguf",
         )
         monitor.record(REASON_PARALLEL)
+        monitor._shadow(_req(priority="high"), monitor.view_for("slot_chat"))
         response = client.get("/fleet/capacity")
         assert response.status_code == 200
         body = response.json()
@@ -831,6 +831,9 @@ def test_fleet_capacity_endpoint_reports_snapshot_and_reasons(tmp_path, monkeypa
         for code in REASON_CODES:
             assert code in body["reasons"]
         assert body["reasons"][REASON_PARALLEL] == 1
+        assert body["shadow"]["high"]["attempts"] == 1
+        assert body["shadow"]["normal"]["attempts"] == 0
+        assert body["shadow"]["high"]["decode_unknown"] == 1
         assert "local:scribe" in body["queues"]
         assert "prompt" not in body
     BackendManager._instance = None
@@ -900,8 +903,105 @@ def test_reply_speed_is_measured_per_slot_and_not_enforced():
     assert speed["utility_cpu"] == {"decode_tok_s": {"1": 11.0}, "prefill_tok_s": {"1": 100.0}}
     # Measuring must not turn on the speed checks (work plan step 3).
     view = monitor.view_for("slot_chat")
-    assert view.decode_tok_s == {} and view.prefill_tok_s == {}
+    assert view.decode_tok_s == {2: 110.0} and view.prefill_tok_s == {2: 3400.0}
 
 
 async def _async_ok():
     return {"ok": True}
+
+
+def _busy_monitor():
+    monitor = _monitor([])
+    monitor.seed_slot("slot_chat", total_slots=3, n_ctx=100_000, active=1, role="chat")
+    monitor.seed_slot("utility_cpu", total_slots=2, n_ctx=32_000, role="utility")
+    holds = [monitor.hold(10, "normal", "slot_chat") for _ in range(2)]
+    monitor.observe_timings("slot_chat", {
+        "prompt_n": 400, "prompt_per_second": 100.0,
+        "predicted_n": 200, "predicted_per_second": 10.0,
+    })
+    for hold in holds:
+        monitor.release(hold)
+    monitor.seed_slot("slot_chat", active=1)
+    return monitor
+
+
+def test_shadow_slow_rates_do_not_wait_divert_or_reduce_kv():
+    async def run():
+        monitor = _busy_monitor()
+        cpu = monitor.hold(1, "normal", "utility_cpu")
+        monitor.observe_completion("utility_cpu", cpu, {}, 100, 100, 200)
+        assert monitor.cpu_queue.value == monitor.cpu_service.value == 0.1
+        monitor.release(cpu)
+        req = _req(role="utility", prompt_uncached=2000)
+        assert choose_lane(req, monitor.view_for("slot_chat")).reason == REASON_CPU
+        monitor.wait_s = 0
+        pick = await monitor.pick_local(req)
+        assert pick.decision.reason == REASON_PARALLEL
+        assert monitor.used_tokens == 2020
+        assert not monitor.view_for("utility_cpu").decode_tok_s
+        counts = monitor.snapshot()["shadow"]["normal"]
+        for reason in ("shadow:decode_floor", "shadow:ttft", "shadow:cpu_overflow"):
+            assert counts[reason] == 1
+        assert counts["cache_guess"] == 1
+        assert monitor.reasons[REASON_CPU] == 0
+        monitor.observe_completion("utility_cpu", pick.hold_id, {"cache_n": 0}, 2000, 0, 500)
+        assert monitor.shadow["normal"]["cache_measured"] == 0
+        monitor.observe_completion("slot_chat", pick.hold_id, {"cache_n": 1800}, 2000, 0, 500)
+        monitor.observe_cache(pick.hold_id, {"cache_n": 0}, 2000)
+        after = monitor.snapshot()["shadow"]["normal"]
+        assert after["cache_measured"] == after["shadow:ttft_saved_by_cache"] == 1
+        assert after["shadow:ttft_measured"] == 0
+        assert counts["cache_measured"] == 0
+        monitor.release(pick.hold_id)
+        await pick.queue.release()
+        assert monitor.used_tokens == 0
+
+    asyncio.run(run())
+
+
+def test_shadow_ignores_unmatched_cache_and_preserves_pins_and_kv():
+    async def run():
+        monitor = _busy_monitor()
+        for cached in (True, -1, "unknown", None, 3000, 0):
+            monitor.seed_slot("slot_chat", active=1)
+            pick = await monitor.pick_local(_req(pinned=True, role="utility", prompt_uncached=2000))
+            assert pick.decision.reason == REASON_PARALLEL
+            monitor.observe_cache(pick.hold_id, {"cache_n": cached}, 2000)
+            monitor.release(pick.hold_id)
+            await pick.queue.release()
+        counts = monitor.snapshot()["shadow"]["normal"]
+        assert counts["shadow:cpu_overflow"] == counts["cpu_unknown"] == 0
+        assert counts["cache_measured"] == counts["shadow:ttft_measured"] == 1
+        assert not monitor._ttft_samples
+        monitor.seed_slot("slot_chat", active=1)
+        monitor.wait_s = 0
+        refused = await monitor.pick_local(_req(prompt_uncached=110_000, role="utility"))
+        assert refused.deny_status == 429
+        assert monitor.shadow["normal"]["cpu_unknown"] == 1
+
+    asyncio.run(run())
+
+
+def test_shadow_cache_from_sse_uses_only_its_own_admission():
+    from local_model_router.service.sse_usage import SseUsageExtractor
+
+    async def run():
+        monitor = _busy_monitor()
+        pick = await monitor.pick_local(_req(priority="high", prompt_uncached=2000))
+        stream = SseUsageExtractor()
+        stream.feed(b'data: {"timings":{"cache_n":1900,"prompt_n":100}}\n\n')
+        monitor.observe_cache(pick.hold_id, stream.timings(), None)
+        counts = monitor.shadow["high"]
+        assert counts["shadow:ttft_saved_by_cache"] == 1
+        assert monitor.shadow["normal"]["cache_measured"] == 0
+        monitor.release(pick.hold_id)
+        await pick.queue.release()
+        monitor.seed_slot("slot_chat", active=1)
+        second = await monitor.pick_local(_req(priority="high", prompt_uncached=2000))
+        monitor.release(second.hold_id)
+        await second.queue.release()
+        monitor.observe_cache(second.hold_id, {"cache_n": 1900}, 2000)
+        assert counts["cache_measured"] == 1
+        assert not monitor._ttft_samples
+
+    asyncio.run(run())

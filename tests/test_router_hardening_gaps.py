@@ -1,7 +1,6 @@
 """Gaps from docs/proposals/router-hardening-2026-12.md, held as strict expected failures.
 
-Each test states the behavior the proposal wants. It fails today, so it is
-marked `xfail(strict=True)`: when the gap is fixed the test starts passing, the
+Each remaining gap is marked `xfail(strict=True)`: when the gap is fixed the test starts passing, the
 suite goes red until the marker is removed, and the fix is on the record.
 """
 
@@ -15,10 +14,6 @@ from local_model_router.service.context import _estimate_prompt_tokens
 from local_model_router.service.fleet_manager import SlotQueues
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="ADR-0030: view_for reads the unfed global EWMA, not the per-slot speed",
-)
 def test_view_for_exposes_measured_speed():
     async def run():
         monitor = CapacityMonitor(SlotQueues(32), lambda: [])

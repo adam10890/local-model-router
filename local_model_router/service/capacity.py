@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import time
 import urllib.error
@@ -253,7 +254,7 @@ def _rate(timings: Mapping[str, Any], count_key: str, rate_key: str, minimum: in
         return None
     if not isinstance(count, (int, float)) or not isinstance(rate, (int, float)):
         return None
-    return float(rate) if count >= minimum and rate > 0 else None
+    return float(rate) if count >= minimum and 0 < rate < math.inf else None
 
 
 class Ewma:
@@ -511,7 +512,7 @@ def vram_alarms(gpus: Any) -> list[str]:
 
 
 def can_admit_parallel(
-    req: CapacityRequest, view: CapacityView
+    req: CapacityRequest, view: CapacityView, *, check_speed: bool = True
 ) -> tuple[bool, tuple[str, ...]]:
     """Slot ceiling, unified KV budget, decode floor, and TTFT SLA.
 
@@ -535,7 +536,7 @@ def can_admit_parallel(
             failures.append("kv_budget")
         elif view.n_eff > 1 and need > context_budget(view.pool_tokens, view.n_eff):
             failures.append("kv_budget")
-    if idle:
+    if idle or not check_speed:
         return (not failures), tuple(failures)
     t_min, ttft_limit = class_limits(req.priority)
     rate = view.decode_tok_s.get(view.active + 1)
@@ -607,13 +608,13 @@ def _cpu_allowed(req: CapacityRequest, view: CapacityView) -> bool:
     return (t_cpu + view.cpu_margin_s) < t_gpu
 
 
-def choose_lane(req: CapacityRequest, view: CapacityView) -> LaneDecision:
+def choose_lane(req: CapacityRequest, view: CapacityView, *, check_speed: bool = True) -> LaneDecision:
     """Pick parallel, CPU overflow, or a GPU swap. Pinned work never falls back to CPU."""
     slot_id = req.slot_id or view.slot_id or "gpu"
     gpu_queue = f"local:{slot_id}"
     if req.role == "scribe" or req.harness_id in {"scribe", "a0_scribe"}:
         return LaneDecision("scribe", REASON_SCRIBE, "local:scribe")
-    if not req.requires_other_gpu_profile and can_admit_parallel(req, view)[0]:
+    if not req.requires_other_gpu_profile and can_admit_parallel(req, view, check_speed=check_speed)[0]:
         return LaneDecision("parallel", REASON_PARALLEL, gpu_queue)
     if req.requires_other_gpu_profile:
         if _in_swap_hold(view):
@@ -627,7 +628,7 @@ def choose_lane(req: CapacityRequest, view: CapacityView) -> LaneDecision:
         ):
             return LaneDecision("swap", REASON_SWAP, gpu_queue)
         return LaneDecision("wait", REASON_WAIT, gpu_queue)
-    if _cpu_allowed(req, view):
+    if check_speed and _cpu_allowed(req, view):
         return LaneDecision("cpu_overflow", REASON_CPU, f"local:{view.cpu_slot_id}")
     return LaneDecision("wait", REASON_WAIT, gpu_queue)
 
@@ -666,9 +667,17 @@ class CapacityMonitor:
         self.wait_s = CAPACITY_WAIT_S
         self._changed = asyncio.Event()
         self._finished = asyncio.Event()
-        self.decode = EwmaSeries()
-        self.prefill = EwmaSeries()
-        # Measured per slot. Not in view_for yet, so admission ignores it.
+        # ADR-0030: speed is observational until its enforcement is reviewed.
+        self.shadow: dict[str, dict[str, int]] = {
+            priority: dict.fromkeys((
+                "attempts", "unavailable", "idle", "cache_guess", "cache_measured",
+                "decode_unknown", "prefill_unknown", "cpu_unknown",
+                "shadow:decode_floor", "shadow:ttft", "shadow:cpu_overflow",
+                "shadow:ttft_measured", "shadow:ttft_saved_by_cache",
+            ), 0)
+            for priority in _CLASS_LIMITS
+        }
+        self._ttft_samples: dict[int, tuple[str, float, int]] = {}
         self.speed: dict[str, tuple[EwmaSeries, EwmaSeries]] = {}
         self.t_swap = Ewma()
         self.cpu_queue = Ewma()
@@ -710,6 +719,7 @@ class CapacityMonitor:
     def release(self, hold_id: Optional[int]) -> None:
         if hold_id is None:
             return
+        self._ttft_samples.pop(hold_id, None)
         held = self._inflight.pop(hold_id, None)
         self._wake_waiters()
         self._finished.set()
@@ -722,12 +732,6 @@ class CapacityMonitor:
         """Let every waiting request check again. Each wake uses a fresh event."""
         changed, self._changed = self._changed, asyncio.Event()
         changed.set()
-
-    def observe_decode(self, k: int, tok_s: float) -> float:
-        return self.decode.update(k, tok_s)
-
-    def observe_prefill(self, k: int, tok_s: float) -> float:
-        return self.prefill.update(k, tok_s)
 
     def observe_timings(self, slot_id: str, timings: Mapping[str, Any]) -> None:
         """Learn speed from a finished reply's llama-server ``timings``.
@@ -748,6 +752,26 @@ class CapacityMonitor:
     def observe_swap(self, seconds: float, *, at: Optional[float] = None) -> float:
         self.last_swap_at = time.time() if at is None else at
         return self.t_swap.update(seconds)
+
+    def observe_completion(
+        self, slot_id: str, hold_id: Optional[int], timings: Mapping[str, Any],
+        prompt_tokens: Optional[int], queued_ms: int, duration_ms: int,
+    ) -> None:
+        """Collect slot rates independently of KV holds. Match cache by hold only."""
+        if hold_id is None:
+            # Explicit local queues have no KV hold, but still report slot speed.
+            if timings:
+                self.observe_timings(slot_id, timings)
+            return
+        held = self._inflight.get(hold_id)
+        if not held or held[2] != slot_id:
+            return
+        if timings:
+            self.observe_timings(slot_id, timings)
+            self.observe_cache(hold_id, timings, prompt_tokens)
+        cpu = self._cpu_observation()
+        if cpu and cpu.slot_id == slot_id and duration_ms > queued_ms:
+            self.observe_cpu(queue_s=queued_ms / 1000, service_s=(duration_ms - queued_ms) / 1000)
 
     def observe_cpu(self, *, queue_s: float, service_s: float) -> None:
         self.cpu_queue.update(queue_s)
@@ -800,6 +824,7 @@ class CapacityMonitor:
 
     def view_for(self, slot_id: str, *, now: Optional[float] = None) -> CapacityView:
         obs = self._obs.get(slot_id)
+        rates = self.speed.get(slot_id)
         cpu = self._cpu_observation()
         # Each slot is its own llama-server, so only its own holds count here.
         held = [row for row in self._inflight.values() if row[2] == slot_id]
@@ -814,8 +839,8 @@ class CapacityMonitor:
             is_sleeping=False if obs is None else obs.is_sleeping,
             model_path="" if obs is None else obs.model_path,
             n_ctx=None if obs is None else obs.n_ctx,
-            decode_tok_s=self.decode.mapping(),
-            prefill_tok_s=self.prefill.mapping(),
+            decode_tok_s=rates[0].mapping() if rates else {},
+            prefill_tok_s=rates[1].mapping() if rates else {},
             running_floors=tuple(
                 floor for _tokens, floor, _slot in held if floor is not None
             ),
@@ -837,30 +862,84 @@ class CapacityMonitor:
     def choose(
         self, req: CapacityRequest, *, now: Optional[float] = None
     ) -> LaneDecision:
-        decision = choose_lane(req, self.view_for(req.slot_id or "gpu", now=now))
+        decision = choose_lane(req, self.view_for(req.slot_id or "gpu", now=now), check_speed=False)
         self.record(decision.reason)
         return decision
+
+    def _shadow(self, req: CapacityRequest, view: CapacityView) -> Optional[float]:
+        """Score once at arrival. Never route, book fewer KV tokens or delay a request."""
+        counts = self.shadow.get(req.priority, self.shadow["normal"])
+        counts["attempts"] += 1
+        if not self.fresh(view.slot_id):
+            counts["unavailable"] += 1
+            return None
+        if not view.active and not view.used_tokens:
+            counts["idle"] += 1
+            return None
+        counts["cache_guess"] += 1
+        k = view.active + 1
+        floor, limit = class_limits(req.priority)
+        if (floor or view.running_floors) and k not in view.decode_tok_s:
+            counts["decode_unknown"] += 1
+        rate = view.prefill_tok_s.get(k)
+        if limit and req.prompt_uncached and not rate:
+            counts["prefill_unknown"] += 1
+        _, failures = can_admit_parallel(req, view)
+        for reason in ("decode_floor", "ttft"):
+            if reason in failures:
+                counts["shadow:" + reason] += 1
+        if (failures and not req.pinned and not req.requires_other_gpu_profile
+                and req.role not in ("chat", "scribe") and view.slot_id != view.cpu_slot_id
+                and (req.priority == "low" or req.role == "utility")):
+            if (not self.fresh(view.cpu_slot_id) or self._obs[view.cpu_slot_id].is_sleeping
+                    or self.cpu_service.value is None
+                    or (req.t_gpu_s is None and _estimate_gpu_s(req, view) is None)):
+                counts["cpu_unknown"] += 1
+            elif _cpu_allowed(req, view):
+                counts["shadow:cpu_overflow"] += 1
+        return limit * rate if limit and rate else None
+
+    def observe_cache(self, hold_id: Optional[int], timings: Mapping[str, Any],
+                      prompt_tokens: Optional[int]) -> None:
+        """Re-score TTFT with this exact reply before release. Never reuse a prefix guess."""
+        if hold_id is None:
+            return
+        sample = self._ttft_samples.pop(hold_id, None)
+        cached = timings.get("cache_n")
+        if sample is None or type(cached) is not int or cached < 0:
+            return
+        if type(prompt_tokens) is int and prompt_tokens > 0:
+            if cached > prompt_tokens:
+                return
+            uncached = prompt_tokens - cached
+        else:
+            # llama.cpp prompt_n already excludes cached tokens.
+            uncached = timings.get("prompt_n")
+            if type(uncached) is not int or uncached < 0:
+                return
+        priority, threshold, estimate = sample
+        counts = self.shadow.get(priority, self.shadow["normal"])
+        counts["cache_measured"] += 1
+        if uncached > threshold:
+            counts["shadow:ttft_measured"] += 1
+        elif cached and estimate > threshold and uncached + cached > threshold:
+            counts["shadow:ttft_saved_by_cache"] += 1
 
     async def pick_local(self, req: CapacityRequest) -> AdmissionPick:
         """Admit on the live per-slot queue, or refuse with an explicit reason."""
         slot_id = req.slot_id or "gpu"
+        view = self.view_for(slot_id)
+        threshold = self._shadow(req, view)
         if not self.fresh(slot_id):
             queue = self.slot_queues.queue_for(slot_id)
             admission = await self._acquire(queue, req.priority)
             hold_id = self._book(req, slot_id)
             return AdmissionPick(queue, admission, None, None, None, hold_id)
 
-        view = self.view_for(slot_id)
-        decision = choose_lane(req, view)
+        decision = choose_lane(req, view, check_speed=False)
         if decision.lane == "swap":
             self.record(decision.reason)
             return AdmissionPick(None, None, decision, 503, REASON_SWAP, None)
-        if decision.lane == "cpu_overflow":
-            cpu_id = decision.queue.split(":", 1)[-1]
-            queue = self.slot_queues.queue_for(cpu_id)
-            admission = await self._acquire(queue, req.priority)
-            self.record(decision.reason)
-            return AdmissionPick(queue, admission, decision, None, None, None)
         if (
             decision.lane not in ("parallel", "wait")
             or req.requires_other_gpu_profile
@@ -868,12 +947,15 @@ class CapacityMonitor:
         ):
             self.record(REASON_WAIT)
             return AdmissionPick(None, None, decision, 429, REASON_WAIT, None)
-        return await self._admit_when_room(req, slot_id)
+        pick = await self._admit_when_room(req, slot_id)
+        if pick.hold_id is not None and threshold is not None:
+            self._ttft_samples[pick.hold_id] = (req.priority, threshold, req.prompt_uncached)
+        return pick
 
     async def _admit_when_room(
         self, req: CapacityRequest, slot_id: str
     ) -> AdmissionPick:
-        """Take a place on the slot, then wait a bounded time for tokens and speed.
+        """Take a place on the slot, then wait a bounded time for token room.
 
         The last check and the booking have no ``await`` between them, so two
         requests cannot both take the same room.
@@ -886,7 +968,7 @@ class CapacityMonitor:
         try:
             while self.fresh(slot_id):
                 view = self.view_for(slot_id)
-                if can_admit_parallel(req, view)[0]:
+                if can_admit_parallel(req, view, check_speed=False)[0]:
                     break
                 waited = time.monotonic() - started
                 if waited >= self.wait_s or _needs_more_than_a_release(req, view):
@@ -984,13 +1066,11 @@ class CapacityMonitor:
                 "fanout_shifts_hermes": self.fanout_shifts_hermes,
             },
             "reservations": self.reservations.rows(),
+            "shadow": {key: dict(row) for key, row in self.shadow.items()},
             "ewma": {
-                "decode": {
-                    str(k): value for k, value in sorted(self.decode.mapping().items())
-                },
-                "prefill": {
-                    str(k): value for k, value in sorted(self.prefill.mapping().items())
-                },
+                # Retain the legacy, historically empty wire keys.
+                "decode": {},
+                "prefill": {},
                 "t_swap_s": self.t_swap.value,
                 "cpu_queue_s": self.cpu_queue.value,
                 "cpu_service_s": self.cpu_service.value,
@@ -1095,6 +1175,8 @@ class CapacityMonitor:
         if parsed is not None:
             obs.total_slots = parsed["total_slots"]
             obs.n_ctx = parsed["n_ctx"]
+            if obs.model_path and obs.model_path != parsed["model_path"]:
+                self.speed.pop(slot_id, None)
             obs.model_path = parsed["model_path"]
             obs.is_sleeping = parsed["is_sleeping"]
         if census is not None:
