@@ -32,3 +32,6 @@
 | 0026 | [Dynamic context budget for solo Hermes and Pi fanout](0026-dynamic-context-fanout.md) | Proposed Amends [0025](0025-live-capacity-admission.md) | 2026-12-10 |
 | 0027 | [Durable fanout leases and steerable Pi workers](0027-durable-fanout-leases-and-steerable-pi-workers.md) | Proposed Amends [0026](0026-dynamic-context-fanout.md) | 2026-12-12 |
 | 0028 | [Shift Hermes off the GPU while a Pi fanout holds it](0028-shift-hermes-off-the-gpu-while-a-pi-fanout-holds-it.md) | Proposed Amends [0024](0024-deterministic-harness-triggers-for-gpu-and-cpu-standby.md) Amends [0026](0026-dynamic-context-fanout.md) | 2026-12-12 |
+| 0029 | [Count prompt tokens exactly at the edges and calibrate elsewhere](0029-count-prompt-tokens-exactly-at-the-edges.md) | Proposed Amends [0025](0025-live-capacity-admission.md) | 2026-12-13 |
+| 0030 | [Run admission speed gates in shadow first](0030-run-admission-speed-gates-in-shadow-first.md) | Proposed Amends [0025](0025-live-capacity-admission.md) | 2026-12-13 |
+| 0031 | [Order waiting requests by predicted work only after a replay shows a gain](0031-order-waiting-requests-by-predicted-work-after-replay.md) | Proposed Amends [0025](0025-live-capacity-admission.md) | 2026-12-13 |

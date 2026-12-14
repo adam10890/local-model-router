@@ -4,7 +4,13 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Documentation
+
+- Router hardening proposals: `docs/proposals/router-hardening-2026-12.md`, Proposed ADR-0029, ADR-0030 and ADR-0031, queue entry Q9, a token-estimate measurement script, and three strict expected-failure tests. No runtime behavior changed.
+
 ### Security
+
+- The optional Hermes taint-gate plugin can hold direct writes to reviewed files in clean and tainted sessions. Configure repository prefixes and scheduled job IDs locally.
 
 - The repository is public, so tracked files must not carry personal or
   machine-local data. `tests/test_repo_hygiene.py` fails on a real Windows
