@@ -410,13 +410,14 @@ def run_prompt(
                     except (PiRpcError, OSError):
                         pass
             if session.settled.wait(0.05):
+                # A settled turn leaves the RPC server listening for input.
+                session.close()
                 text = session.output()
                 try:
                     rc = session.proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     kill(session.proc.pid)
                     return -1, text
-                session.close()
                 if rc not in (0, None):
                     return rc, text
                 return 0, text

@@ -445,13 +445,16 @@ def cmd_launch(a):
     jd = jobs_dir() / job
     jd.mkdir(parents=True)
     session = a.pnp_session or f"worker-{job}"
-    scribe_sink.init_work_page(
-        session,
-        a.commitment_id or "pending",
-        a.goal or "Delegated work step",
-        [],
-        [a.step_id],
-    )
+    try:
+        scribe_sink.init_work_page(
+            session,
+            a.commitment_id or "pending",
+            a.goal or "Delegated work step",
+            [],
+            [a.step_id],
+        )
+    except RuntimeError:
+        emit({"ok": False, "error": "notebook_step_unavailable"}, 1)
     if a.brief_file:
         brief = Path(a.brief_file).read_text(encoding="utf-8")
     else:
@@ -1117,6 +1120,7 @@ def run_fanout(
     alive=None,
 ):
     """Gate on capacity, reserve B(N), run isolated Pi pages, then release."""
+    started = time.perf_counter_ns()
     if not _MEMBER_NAME.fullmatch(group or ""):
         raise FanoutError("invalid_group")
     members = []
@@ -1201,7 +1205,9 @@ def run_fanout(
             )
         members = live
         reserve_started = True
+        reserving = time.perf_counter_ns()
         payload = reserve(group, members, ttl)
+        reserved = time.perf_counter_ns()
         budget = payload.get("context_budget") if isinstance(payload, dict) else None
         if not isinstance(budget, int) or budget <= 0:
             raise FanoutError("context_budget_unavailable")
@@ -1245,7 +1251,10 @@ def run_fanout(
             else "Work only inside the attached brief.\n"
         )
         brief_root = Path(brief_dir) if brief_dir else None
-        scribe_sink.init_work_page(group, group, "Pi fanout", [], members)
+        opening = time.perf_counter_ns()
+        # Only a newly admitted run under the group lock can reopen its pages.
+        scribe_sink.init_work_page(group, group, "Pi fanout", [], members, restart=True)
+        opened = time.perf_counter_ns()
         jobs = []
         for member in members:
             agent_dir = root / member
@@ -1319,6 +1328,7 @@ def run_fanout(
             )
 
         def _run_one(job):
+            worker_start = time.perf_counter_ns()
             code, output, status, attempt = 1, "", "failed", 1
             for attempt in range(1, job["max_attempts"] + 1):
                 if (job["agent_dir"] / "stop.request").is_file():
@@ -1356,6 +1366,7 @@ def run_fanout(
                     )
                     continue
                 status = "failed"
+            worker_end = time.perf_counter_ns()
             if status == "done" and any(
                 line.lstrip().startswith("BLOCKED:")
                 for line in (output or "").splitlines()
@@ -1386,6 +1397,8 @@ def run_fanout(
                     pnp_ok = False
             return {
                 "member": job["member"],
+                "work_ms": (worker_end - worker_start) / 1e6,
+                "record_ms": (time.perf_counter_ns() - worker_end) / 1e6,
                 "status": status,
                 "exit_code": code,
                 "attempt": attempt,
@@ -1396,9 +1409,11 @@ def run_fanout(
                 "terminal": wrote,
             }
 
+        prepared = time.perf_counter_ns()
         with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as pool:
             workers = list(pool.map(_run_one, jobs))
-        return {
+        finished = time.perf_counter_ns()
+        result = {
             "ok": all(item["status"] == "done" and item["pnp_ok"] for item in workers),
             "group": group,
             "context_budget": budget,
@@ -1422,6 +1437,19 @@ def run_fanout(
                     pass
                 touch_lease(root / member / "lease.json", released=True)
         _release_group(group_lock)
+
+    ended = time.perf_counter_ns()
+    # Elapsed intervals partition wall time. Per-worker intervals overlap.
+    result["timings_ms"] = {
+        "admission": (reserving - started) / 1e6,
+        "reserve": (reserved - reserving) / 1e6,
+        "prepare": (prepared - reserved - (opened - opening)) / 1e6,
+        "notebook": (opened - opening) / 1e6,
+        "parallel": (finished - prepared) / 1e6,
+        "release": (ended - finished) / 1e6,
+        "total": (ended - started) / 1e6,
+    }
+    return result
 
 
 def stop_member(group, member, *, jobs_root=None, release=None, kill=None):
@@ -1503,6 +1531,21 @@ def queue_control(group, member, kind, message, *, jobs_root=None):
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps({"message": message}) + "\n")
     return {"ok": True, "queued": kind, "group": group, "member": member}
+
+
+def _handoff_advice(workload):
+    import handoff_policy
+
+    def fetch(path):
+        return _router_json("GET", path, None, "advice", timeout=2)
+
+    return handoff_policy.advise(
+        workload, jobs_dir().parent / "handoff-evidence", fetch, fanout_lease.assess_capacity
+    )
+
+
+def cmd_advise(a):
+    emit(_handoff_advice(a.workload))
 
 
 def cmd_fanout(a):
@@ -1636,6 +1679,8 @@ def build_parser():
     sub.add_parser("list-jobs")
     rp = sub.add_parser("_run-job")
     rp.add_argument("manifest")
+    advice = sub.add_parser("advise")
+    advice.add_argument("--workload", required=True)
     fp = sub.add_parser("fanout")
     fp.add_argument("--group", required=True)
     fp.add_argument("--pages", required=True)
@@ -1668,6 +1713,7 @@ def main(argv=None):
         "status": cmd_status,
         "list-jobs": cmd_list,
         "_run-job": cmd_run_job,
+        "advise": cmd_advise,
         "fanout": cmd_fanout,
         "stop": cmd_stop,
         "steer": cmd_steer,

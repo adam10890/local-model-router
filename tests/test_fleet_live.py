@@ -25,9 +25,8 @@ def _async_ok():
 def _app(tmp_path, monkeypatch, *, hermes_model="slot_chat", jobs=None):
     monkeypatch.delenv("A0_LMM_ROUTER_API_KEY", raising=False)
     if jobs is None:
-        monkeypatch.delenv("WORKER_JOBS_DIR", raising=False)
-    else:
-        monkeypatch.setenv("WORKER_JOBS_DIR", str(jobs))
+        jobs = tmp_path / "missing-jobs"
+    monkeypatch.setenv("WORKER_JOBS_DIR", str(jobs))
     monkeypatch.setattr(
         "local_model_router.helpers.smart_router.health._aiohttp_probe",
         lambda url, timeout: _async_ok(),

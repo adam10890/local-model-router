@@ -74,6 +74,16 @@ Do not introduce Agent Zero imports or assumptions into this codebase.
 - `CONTRIBUTING.md` — public Git and contribution workflow; keep it aligned
   with `docs/development/git-workflow.md`.
 - `CLAUDE.md` — Claude Code entrypoint; it points back to this DOX contract.
+- `integrations/hermes/delegated-worker/` owns Pi RPC handoff and elapsed
+  measurements. HANDOFF.md and handoff-policy.json define evidence for
+  recommendations. Default to solo when evidence is absent. Keep concurrent worker intervals separate from wall time.
+  Only the separate operator benchmark records pairs. Unsigned evidence
+  can request human review but never authorizes dispatch.
+  A completed notebook step cannot be relaunched. Only a newly admitted
+  fanout under its group lock can explicitly restart its pages.
+  A settled turn requires EOF and a verified exit before reporting success.
+  Fellowship resumes one verified stage in the existing notebook. Keep
+  resume measurements separate from paired parallel execution evidence.
 - `tests/` — hermetic pytest suite; no live fleet or GPU required.
 - The service is lifecycle-free **by default**: it routes to running slots.
   Fleet control (start/stop slots via `BackendManager` — docker, subprocess,

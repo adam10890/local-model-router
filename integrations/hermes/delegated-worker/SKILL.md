@@ -1,6 +1,6 @@
 ---
 name: delegated-worker
-version: 0.4.0
+version: 0.5.0
 description: >
   Dispatch multi-step coding/research/debug work from chat to a privacy-gated background CLI worker (local Pi by default; Claude/Codex only after the disclosure gate), tracked in maakav (personal task tracker) and Pen & Paper.
 tags: [workers, delegation, privacy, pnp, commitments]
@@ -13,10 +13,23 @@ metadata:
 
 Keep chat thin and responsive. Do not run multi-step work in the chat.
 
-For any multi-step coding, research, debugging, or repo work:
+Before considering Pi fanout consult [HANDOFF.md](HANDOFF.md) and run
+`python <skill-dir>/scripts/worker_dispatch.py advise --workload <class>`.
+Default to solo for unknown tasks, missing evidence or any failed check.
+A `review_required` result requires independent operator verification and
+approval. It never authorizes automatic dispatch. Keep operator experiments
+separate. A single background job is not a fanout.
+
+For a stage change or reset, follow [Fellowship](HANDOFF.md#fellowship-resume-one-stage).
+Keep the existing commitment and notebook. Check the latest verified step
+before launching anything. A handoff alone never calls for parallel workers.
+
+For an authorized new background step:
 
 1. Create or link the commitment (`--create-commitment-title` or `--commitment-id`).
-2. Launch in the background with `worker_dispatch.py launch --background`.
+2. Launch with `worker_dispatch.py launch --background`. For a continuation,
+   pass the existing `--pnp-session`, a distinct `--step-id` and a checked
+   `--brief-file`. Do not relaunch a running or completed step.
 3. Send ONE quiet start message: `[#<short_id>] <executor> started - PnP: http://127.0.0.1:8775/`
 4. Free the chat. Do not poll from chat.
 
@@ -67,3 +80,24 @@ Each worker runs `pi --mode rpc` (not a blocking `pi -p`) against `http://127.0.
 Cloud keys stay off the child environment. `ROUTER_API_KEY` defaults when it is unset. `pi.cmd` is resolved with `shutil.which`.
 
 Files: `scripts/worker_dispatch.py` (launch, fanout, stop, steer, follow-up, status, list-jobs), `scripts/pi_rpc.py` (Pi JSONL RPC), `scripts/fanout_lease.py` (leases and the capacity gate), `scripts/scribe_sink.py` (PnP work page, brief packing, outcome recording). Tests: `python -m unittest discover -s tests -v` from this folder. The tests are hermetic: they use `tests/fake_pnp.py`, `tests/fake_worker.py`, `tests/fake_pi_rpc.py` and `tests/fake_maakav.py`.
+
+## Measuring Pi handoff
+
+On return, `fanout` includes monotonic elapsed `timings_ms`. The non-overlapping
+intervals are admission (including waiting), reserve, notebook (initial page
+and steps), prepare (briefs, local checks, models and manifests), parallel
+(through worker outcome recording), and release (including cleanup).
+They sum to total. The workers' work_ms (startup through exit including retries)
+and record_ms (including notebook lock wait) overlap. Do not sum them or
+add them to total. Inspect ok, every worker status and pnp_ok, and verify
+answers independently. A failed handoff is a failed sample. Exceptions before
+a normal return do not have a timing payload.
+
+For a solo comparison start the outer stopwatch before deciding how to split.
+Include planning, writing source briefs, any compaction, dispatcher time,
+collection, synthesis and checking the final answer. Measure return to the
+original window separately. Alternate order on the same inputs. Test an
+unrelated recall question during work and again after the window returns.
+Verify the actual Pi pin and observed overlap. A reservation alone proves
+neither. Do not enable automatic splitting on a workload without a correct,
+faster result and a usable conversation.

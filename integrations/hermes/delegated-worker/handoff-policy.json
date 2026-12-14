@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "minimum_pairs": 4,
+  "minimum_gain": 0.1,
+  "minimum_win_rate": 0.75,
+  "reply_factor": 1.25,
+  "reply_slack_ms": 500,
+  "max_age_days": 14,
+  "workloads": {
+    "extract-short": {
+      "pages": 2,
+      "items_per_page": 24,
+      "compression": false
+    },
+    "extract-medium": {
+      "pages": 2,
+      "items_per_page": 56,
+      "compression": false
+    },
+    "extract-long-context": {
+      "pages": 2,
+      "items_per_page": 24,
+      "compression": true
+    }
+  }
+}

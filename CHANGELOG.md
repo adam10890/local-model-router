@@ -6,8 +6,19 @@ All notable changes to this project are documented here.
 
 ### Added
 
+- Local handoff advice checks paired speed, continuity, Pi placement and capacity.
+
+- Pi fanout reports wall time for admission, reservation, notebook setup,
+  preparation, parallel execution and release, plus individual worker times.
+
 - Per-priority shadow admission counters on GET /fleet/capacity. Per-slot
   measurements and matched cache observations do not change live dispatch.
+
+### Fixed
+
+- Preserve terminal notebook steps on replay. Reject a repeated single-worker launch.
+- Close Pi RPC input after a settled turn so a completed answer can exit
+  cleanly on Windows instead of timing out during shutdown.
 
 ### Documentation
 

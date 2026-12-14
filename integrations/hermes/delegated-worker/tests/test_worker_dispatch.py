@@ -184,6 +184,39 @@ class DispatchTests(Base):
         self.assertNotIn("-p", pi["argv"])
         self.assertFalse(any("CSV" in arg for arg in pi["argv"]))
 
+    def test_fellowship_resume_uses_checked_brief_and_existing_records(self):
+        session = f"delegation_{self.cid}_parser_20261214"
+        with mock.patch.dict(os.environ, self.env):
+            scribe_sink.init_work_page(
+                session, self.cid, "Parser", ["obsolete instruction"], ["plan"]
+            )
+        brief = self.target / "step.md"
+        brief.write_text(f"{CLEAN_TASK}\n{CLEAN_ACCEPT}", encoding="utf-8")
+        rc, out = self.dispatch(
+            "launch", "--executor", "pi", "--target-dir", str(self.target),
+            "--commitment-id", self.cid, "--pnp-session", session,
+            "--step-id", "implement", "--brief-file", str(brief),
+        )
+        self.assertEqual((rc, out["status"]), (0, "done"))
+        self.assertEqual(self.stored()["pnp_session"], session)
+        ledger = self.data / "fake_maakav.json"
+        self.assertEqual(len(json.loads(ledger.read_text(encoding="utf-8"))["commitments"]), 1)
+        notebooks = json.loads(self.state.read_text(encoding="utf-8"))["sessions"]
+        self.assertEqual(list(notebooks), [session])
+        self.assertIn("obsolete instruction", str(notebooks[session]))
+        [worker] = self.marker_lines()
+        self.assertEqual(worker["name"], "pi")
+        self.assertIn(CLEAN_TASK, worker["stdin"])
+        self.assertIn(CLEAN_ACCEPT, worker["stdin"])
+        self.assertNotIn("obsolete instruction", worker["stdin"])
+
+    def test_replaying_completed_step_never_starts_second_worker(self):
+        rc, _ = self.launch(executor="pi", session="once")
+        self.assertEqual(rc, 0)
+        rc, out = self.launch(executor="pi", session="once")
+        self.assertEqual((rc, out["error"]), (1, "notebook_step_unavailable"))
+        self.assertEqual(len(self.marker_lines()), 1)
+
     def test_lifecycle_done_and_failed(self):
         rc, out = self.launch(executor="pi", session="slug-ok")
         self.assertEqual((rc, out["status"], out["exit_code"]), (0, "done", 0))

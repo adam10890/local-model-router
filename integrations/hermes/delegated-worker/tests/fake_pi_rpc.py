@@ -74,4 +74,6 @@ while True:
             }
         )
         _emit({"type": "agent_settled"})
+        if os.environ.get("FAKE_PI_WAIT_EOF"):
+            sys.stdin.buffer.read()
         break
