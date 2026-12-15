@@ -30,7 +30,7 @@ _SWAP_WAIT_LEGACY_ENV = "A0_LMM_ROUTER_SWAP_WAIT_SECONDS"
 _MAX_SWAP_WAIT_SECONDS = 60.0
 _LEASE_WAIT_ENV = "IMPERIUM_LEASE_WAIT_SECONDS"
 # Below Hermes local TTFB watchdog (900s): a held request must not be killed client-side.
-_MAX_LEASE_WAIT_SECONDS = 840.0
+LEASE_WAIT_CEILING_SECONDS = 840.0
 _LEASE_POLL_SECONDS = 1.0
 
 # Omitted profiles stay "off" so an old file does not start advertising thinking.
@@ -59,7 +59,7 @@ _LAUNCH_EXCLUDED_KEYS = {
 
 def _clamp_lease_wait(raw: Any) -> float:
     try:
-        return max(0.0, min(_MAX_LEASE_WAIT_SECONDS, float(raw)))
+        return max(0.0, min(LEASE_WAIT_CEILING_SECONDS, float(raw)))
     except (TypeError, ValueError):
         return 0.0
 
