@@ -8,8 +8,9 @@ All notable changes to this project are documented here.
 
 - The WhatsApp receipt plugin answers a busy session with a live Hebrew status
   (elapsed time, current tool, step, last activity, background workers). A short
-  status question gets that status and is not queued; any other message is still
-  queued. Missing private gateway fields fall back to "נוסף לרשימת המשימות".
+  text-only status question skips the queue on confirmed delivery. Reports
+  exclude workers from other sessions. Attachments and unconfirmed requests
+  stay with Hermes. Missing details produce a status-unavailable notice.
   Package version `0.27.1`.
 
 ### Added

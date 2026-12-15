@@ -106,6 +106,9 @@ Do not introduce Agent Zero imports or assumptions into this codebase.
   GGUF identity dynamically from the live slot.
 - Config previews and telemetry must redact secrets and never include prompt
   bodies.
+- The WhatsApp receipt plugin reports only delegations scoped to the current
+  session. Consume plain status questions only after confirmed delivery.
+  Keep media, slash commands and unconfirmed requests in gateway dispatch.
 - This repository is public. Never commit personal or machine-local data:
   real user paths, emails, phone numbers, WhatsApp IDs, LAN addresses or
   machine names. Use placeholders (`C:\Users\someone`, `example.invalid`).

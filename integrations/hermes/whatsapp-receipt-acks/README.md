@@ -3,13 +3,13 @@
 Hermes plugin that sends short WhatsApp receipts, without per-step tool messages:
 
 - **"מתחיל לעבוד"** when Hermes picks up a new task while idle.
-- A live status when a message arrives while Hermes is already busy (queue mode): how long the turn has been running, the current tool, the step (`api_call_count/max_iterations`), the last activity, and how many background workers are running (with their current tool). Example: "עובד כבר 4 דק׳. כלי נוכחי: web_search. שלב 12/90. אין עובדי רקע." The receipt also says the message was queued ("נוסף לרשימת המשימות").
+- A busy receipt includes elapsed time, current tool, step (`api_call_count/max_iterations`) and last activity. Only async delegations matching this session contribute counts and tool names. The registry does not cover all gateway background jobs, so an empty match is omitted.
 - While the agent is still starting, the status says "מתחיל עכשיו."
-- If those private gateway fields are missing, the busy receipt stays the static "נוסף לרשימת המשימות".
+- If the private gateway fields are missing, ordinary busy messages get "נוסף לרשימת המשימות". A status question gets a status-unavailable reply.
 
-At most one receipt per chat every 1.5 s, because Hermes merges same-sender texts sent within about a second into one queued turn. The long status is sent at most once per chat every 30 s; a later ordinary message in that window gets only "נוסף לרשימת המשימות" and is still queued.
+Ordinary queued receipts are debounced for 1.5 seconds per session. For 30 seconds after a confirmed status, an ordinary message gets only "נוסף לרשימת המשימות".
 
-A short status question ("מה המצב", "מה קורה", "סטטוס", "עדכון", "איפה אתה עומד", "status", with light punctuation) is answered with the live status and is **not** queued, so it cannot come back later as a stale turn. Any other message is still queued. Asking again after the 1.5 s window gets a fresh status.
+For a plain text question ("מה המצב", "מה קורה", "סטטוס", "עדכון", "איפה אתה עומד", "status", with light punctuation), the plugin skips dispatch only after a confirmed status, including one delivered within the last 1.5 seconds. Missing adapter, unconfirmed send or a five-second timeout leaves the question with Hermes. Attachments always stay in dispatch, even with a matching caption.
 
 It hooks `pre_gateway_dispatch`, which runs once per inbound message, including messages that arrive mid-task. It only acts on WhatsApp DMs, and it skips slash commands, internal events, and senders that are not authorized (the hook runs before auth).
 

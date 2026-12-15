@@ -30,6 +30,7 @@ class Adapter:
 
     async def send(self, chat_id, text):
         self.sent.append((chat_id, text))
+        return SimpleNamespace(success=True)
 
 
 class _Background:
@@ -175,7 +176,7 @@ def test_busy_status_reports_elapsed_tool_step_and_activity(monkeypatch):
     assert "כלי נוכחי: web_search." in text
     assert "שלב 12/90." in text
     assert "פעילות אחרונה לפני 8 שנ׳: מחפש תשובה." in text
-    assert "אין עובדי רקע." in text
+    assert "עובדי רקע" not in text
     assert text.endswith(acks.QUEUED_TEXT)
 
 
@@ -195,7 +196,8 @@ def test_missing_apis_and_exceptions_fall_back_to_queued_text(monkeypatch):
     acks._last_queued_ack.clear()
     hidden.adapter.sent.clear()
     assert _run(hidden, _event("מה המצב?", chat="c1b")) == [_SKIP]
-    assert hidden.adapter.sent == [("c1b", acks.QUEUED_TEXT)]
+    assert hidden.adapter.sent == [("c1b", acks.STATUS_UNAVAILABLE)]
+    assert acks.QUEUED_TEXT not in hidden.adapter.sent[0][1]
 
     acks._last_queued_ack.clear()
     peek_boom = Gateway(busy=True, peek_boom=True)
@@ -220,17 +222,25 @@ def test_running_delegations_list_their_tools(monkeypatch):
         {"status": "stalling", "children_activity": [{"current_tool": "web_search"}]},
         {"status": "running"},
     ]
+    for row in rows:
+        row["session_key"] = "wa:c1"
+    rows.extend([
+        {"session_key": "wa:other", "status": "running", "current_tool": "private_tool"},
+        {"status": "running", "current_tool": "unknown_owner"},
+    ])
     gateway = _busy(monkeypatch, agent=FakeAgent(summary=_summary(), delegations=rows))
     assert _run(gateway, _event("רקע")) == [None]
     text = gateway.adapter.sent[0][1]
     assert "עובדי רקע: 3 (terminal, web_search)." in text
     assert "old_tool" not in text
+    assert "private_tool" not in text and "unknown_owner" not in text
 
 
 def test_delegations_come_from_the_module_when_the_agent_has_none(monkeypatch):
     module = SimpleNamespace(
         list_async_delegations=lambda: [
-            {"status": "running", "children_activity": [{"current_tool": "browser"}]}
+            {"session_key": "wa:c1", "status": "running", "children_activity": [{"current_tool": "browser"}]},
+            {"session_key": "wa:other", "status": "running", "current_tool": "unrelated"},
         ]
     )
     monkeypatch.setitem(sys.modules, "agent", SimpleNamespace(__path__=[]))
@@ -239,6 +249,44 @@ def test_delegations_come_from_the_module_when_the_agent_has_none(monkeypatch):
     gateway = _busy(monkeypatch, agent=FakeAgent(summary=_summary()))
     assert _run(gateway, _event("מודול")) == [None]
     assert "עובדי רקע: 1 (browser)." in gateway.adapter.sent[0][1]
+    assert "unrelated" not in gateway.adapter.sent[0][1]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("media_urls", ["document"]), ("media_types", ["image/png"]),
+    ("message_type", SimpleNamespace(value="photo")), ("attachments", ["file"]),
+])
+def test_status_caption_stays_queued(monkeypatch, field, value):
+    gateway = _busy(monkeypatch)
+    event = _event("סטטוס")
+    setattr(event, field, value)
+    assert _run(gateway, event) == [None]
+    assert gateway.adapter.sent[0][1].endswith(acks.QUEUED_TEXT)
+
+
+@pytest.mark.parametrize("failure", ["absent", "refused", "unknown", "raised", "timeout"])
+def test_status_requires_confirmed_delivery_and_can_retry(monkeypatch, failure):
+    gateway = _busy(monkeypatch)
+
+    async def send(*_args):
+        if failure == "raised":
+            raise OSError("transport")
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        return None if failure == "unknown" else SimpleNamespace(success=False)
+
+    monkeypatch.setattr(acks, "STATUS_SEND_TIMEOUT", 0.05)
+    gateway.adapter = None if failure == "absent" else SimpleNamespace(send=send)
+    assert _run(gateway, _event("status")) == [None]
+    gateway.adapter = Adapter()
+    assert _run(gateway, _event("status")) == [_SKIP]
+    assert len(gateway.adapter.sent) == 1
+
+
+def test_unconfirmed_receipt_does_not_swallow_a_status_question(monkeypatch):
+    gateway = _busy(monkeypatch)
+    assert _run(gateway, _event("work"), _event("status")) == [None, _SKIP]
+    assert any(acks.QUEUED_TEXT not in text for _, text in gateway.adapter.sent)
 
 
 def test_debounce_and_status_throttle(monkeypatch):

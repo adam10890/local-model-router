@@ -108,9 +108,9 @@ The rule that makes every agent read and pay this ledger lives in the root
 ### D5. WhatsApp receipt acks end to end
 
 - **Owed by:** PR #69, merged 2026-12-12 by Adam's decision.
-- **Why open:** the plugin was installed and registered on the PC, and its
-  logic was tested against a fake gateway that uses Hermes v0.23.5's
-  signatures. No WhatsApp message was sent through it.
+- **Why open:** a live busy query on the initial #80 revision skipped the
+  queue without a stale turn. Recheck the revised plugin with a clean session
+  after approved deployment. Synthetic tests cover failed delivery and scope.
 - **Needs:** the PC's Hermes gateway with the plugin enabled, WhatsApp, and
   `busy_input_mode: queue`.
 - **Check:**
@@ -125,6 +125,8 @@ The rule that makes every agent read and pay this ledger lives in the root
   4. Send `/status`. Pass: no receipt.
   5. Pass: `logs/agent.log` has no `whatsapp-receipt-acks: skipped` or
      `status unavailable` warning. That warning means a private gateway API changed.
+  6. Confirm that a status caption does not swallow an attachment and a second
+     session's tools stay private. Expect one final answer per actual task.
 
 ### D6. Live Hermes pin during a Pi fanout
 

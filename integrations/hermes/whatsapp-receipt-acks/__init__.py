@@ -16,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 START_TEXT = "מתחיל לעבוד"
 QUEUED_TEXT = "נוסף לרשימת המשימות"
+STATUS_UNAVAILABLE = "העבודה עדיין מתבצעת. פרטי המצב אינם זמינים כרגע."
+STATUS_SEND_TIMEOUT = 5.0
 # Same-sender texts sent within ~1 s while busy are merged by Hermes into one queued
 # turn; send at most one receipt per chat inside this window.
 QUEUED_DEBOUNCE_SECONDS = 1.5
@@ -25,7 +27,7 @@ STATUS_THROTTLE_SECONDS = 30.0
 # be a turn that is still running.
 _MAX_ELAPSED_SECONDS = 48 * 3600
 _UNBOUNDED_ITERATIONS = 1_000_000_000
-_RUNNING_DELEGATIONS = frozenset({"running", "stalling"})
+_RUNNING_DELEGATIONS = frozenset({"running", "stalling", "finalizing"})
 _STATUS_QUERIES = frozenset({
     "מה המצב",
     "מה קורה",
@@ -169,20 +171,23 @@ def _worker_tools(row: dict) -> list[str]:
     return tools
 
 
-def _workers_text(rows) -> str | None:
-    if not isinstance(rows, list):
+def _workers_text(rows, session_key) -> str | None:
+    if not session_key or not isinstance(rows, list):
         return None
     count = 0
     tools: list[str] = []
     for row in rows:
-        if not isinstance(row, dict) or str(row.get("status") or "") not in _RUNNING_DELEGATIONS:
+        # The registry spans all chats. Never infer ownership from tool names.
+        if not isinstance(row, dict) or row.get("session_key") != session_key:
+            continue
+        if str(row.get("status") or "") not in _RUNNING_DELEGATIONS:
             continue
         count += 1
         for tool in _worker_tools(row):
             if tool not in tools:
                 tools.append(tool)
     if count == 0:
-        return "אין עובדי רקע."
+        return None  # Native /bg jobs are not in the delegation registry.
     shown = ", ".join(tools[:4])
     if shown:
         return f"עובדי רקע: {count} ({shown})."
@@ -226,7 +231,7 @@ def _busy_status(gateway, session_key) -> str | None:
         activity = _activity_text(summary)
         if activity:
             parts.append(activity)
-        workers = _workers_text(_delegation_rows(agent))
+        workers = _workers_text(_delegation_rows(agent), session_key)
         if workers:
             parts.append(workers)
         return " ".join(parts) if parts else None
@@ -235,40 +240,25 @@ def _busy_status(gateway, session_key) -> str | None:
         return None
 
 
-def _skip_status_query() -> dict:
-    return {"action": "skip", "reason": "status-query"}
+def _plain_text(event) -> bool:
+    kind = getattr(event, "message_type", "text")
+    return getattr(kind, "value", kind) == "text" and not any(
+        getattr(event, field, None)
+        for field in ("media_urls", "media_types", "media_filenames", "attachments")
+    )
 
 
-def _queued_reply(gateway, session_key, chat_id, text, now):
-    """Text to send for a busy-session message, and the hook result.
-
-    Ordinary messages keep the 1.5s debounce and a 30s status throttle. A
-    throttled ordinary message falls back to ``QUEUED_TEXT`` and stays queued.
-    A status question is answered with the live status and is not queued.
-    """
-    status_query = _is_status_query(text)
-    if now - _last_queued_ack.get(chat_id, 0.0) < QUEUED_DEBOUNCE_SECONDS:
-        return (None, _skip_status_query()) if status_query else (None, None)
-
-    throttled = now - _last_status_ack.get(chat_id, 0.0) < STATUS_THROTTLE_SECONDS
-    status = _busy_status(gateway, session_key) if status_query or not throttled else None
-    _last_queued_ack[chat_id] = now
-    if status_query:
-        if status:
-            _last_status_ack[chat_id] = now
-            return status, _skip_status_query()
-        return QUEUED_TEXT, _skip_status_query()
-    if status:
-        _last_status_ack[chat_id] = now
-        return f"{status}\n{QUEUED_TEXT}", None
-    return QUEUED_TEXT, None
-
-
-async def _send(adapter, chat_id: str, text: str) -> None:
+async def _send(adapter, chat_id: str, text: str, status_key=None) -> bool:
     try:
-        await adapter.send(chat_id, text)
+        result = await adapter.send(chat_id, text)
+        if getattr(result, "success", False) is True:
+            if status_key:
+                _last_status_ack[status_key] = time.monotonic()
+            return True
+        logger.warning("whatsapp-receipt-acks: send unconfirmed")
     except Exception as exc:  # never let an ack failure matter
         logger.warning("whatsapp-receipt-acks: send failed (%s)", type(exc).__name__)
+    return False
 
 
 async def on_dispatch(event, gateway=None, **kwargs):
@@ -293,21 +283,33 @@ async def on_dispatch(event, gateway=None, **kwargs):
         session_key = gateway._session_key_for_source(source)
         busy = bool(gateway._is_session_running(session_key))
         chat_id = source.chat_id
-        now = time.monotonic()
-        if busy:
-            reply, action = _queued_reply(gateway, session_key, chat_id, text, now)
-        else:
-            reply, action = START_TEXT, None
-        if reply is None:
-            return action
-
         adapter = gateway._delivery_adapter_for(source)
         if adapter is None:
-            return action
-        task = asyncio.create_task(_send(adapter, chat_id, reply))
+            return None
+        now = time.monotonic()
+        reply = START_TEXT
+        status_key = None
+        if busy:
+            age = now - _last_status_ack.get(session_key, float("-inf"))
+            if _plain_text(event) and _is_status_query(text):
+                # Consume only after a confirmed answer, including during a burst.
+                if age >= QUEUED_DEBOUNCE_SECONDS:
+                    reply = _busy_status(gateway, session_key) or STATUS_UNAVAILABLE
+                    if not await asyncio.wait_for(
+                        _send(adapter, chat_id, reply, session_key), timeout=STATUS_SEND_TIMEOUT
+                    ):
+                        return None
+                return {"action": "skip", "reason": "status-query"}
+
+            if now - _last_queued_ack.get(session_key, float("-inf")) < QUEUED_DEBOUNCE_SECONDS:
+                return None
+            _last_queued_ack[session_key] = now
+            status = _busy_status(gateway, session_key) if age >= STATUS_THROTTLE_SECONDS else None
+            reply = f"{status}\n{QUEUED_TEXT}" if status else QUEUED_TEXT
+            status_key = session_key if status else None
+        task = asyncio.create_task(_send(adapter, chat_id, reply, status_key))
         _tasks.add(task)
         task.add_done_callback(_tasks.discard)
-        return action
     except Exception as exc:
         logger.warning("whatsapp-receipt-acks: skipped (%s)", type(exc).__name__)
     return None
