@@ -70,12 +70,16 @@ def test_oversized_prompt_is_a_retryable_503_when_the_lease_outlasts_the_wait(
 ):
     client, calls = _lease_app(tmp_path, monkeypatch, wait_seconds=1)
 
+    started = time.monotonic()
     response = _chat(client, "a" * (CPU_WINDOW * 4))
+    elapsed = time.monotonic() - started
 
     assert response.status_code == 503, response.text
     assert response.json()["error"]["code"] == "gpu_leased_by_studio"
     assert response.headers["retry-after"] == "120"
     assert calls == []
+    # One lease budget, not a second wait inside the ingress refresh.
+    assert elapsed < 1.8
 
 
 def test_prompt_that_fits_the_cpu_keeps_running_there_during_the_lease(tmp_path, monkeypatch):

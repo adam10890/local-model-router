@@ -1242,7 +1242,9 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                 headers=fleet_headers(),
             )
 
-    async def refresh_hermes_ingress(*, decision: Any = None) -> Optional[Response]:
+    async def refresh_hermes_ingress(
+        *, decision: Any = None, wait_for_lease: bool = True
+    ) -> Optional[Response]:
         if not hermes_request or ctx.hermes_watcher is None:
             return None
         try:
@@ -1253,7 +1255,7 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                 type(exc).__name__,
             )
         retry = ctx.hermes_watcher.retry_response()
-        if retry is not None and retry[0] == "gpu_leased_by_studio":
+        if wait_for_lease and retry is not None and retry[0] == "gpu_leased_by_studio":
             retry, waited_ms = await ctx.hermes_watcher.wait_while_leased()
             swap_wait_state["ms"] += waited_ms
         if retry is not None and retry[0] == "gpu_swap_in_progress":
@@ -1342,7 +1344,9 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
             await asyncio.sleep(1.0)
             swap_wait_state["ms"] += 1000
         repin_hermes()
-        return await refresh_hermes_ingress()
+        # The budget above is already spent. Waiting again here would stack a
+        # second lease_wait_seconds and can blow the 900s Hermes watchdog.
+        return await refresh_hermes_ingress(wait_for_lease=False)
 
     if hermes_request and ctx.hermes_watcher is not None:
         repin_hermes()
