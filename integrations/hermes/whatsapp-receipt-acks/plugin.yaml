@@ -1,6 +1,6 @@
 name: whatsapp-receipt-acks
-version: 0.1.0
-description: "WhatsApp receipts: 'מתחיל לעבוד' when Hermes starts a new task, 'נוסף לרשימת המשימות' when a message arrives while Hermes is busy. No per-step tool messages."
+version: 0.2.0
+description: "WhatsApp receipts: 'מתחיל לעבוד' when Hermes is idle, and a live Hebrew status when a message arrives while Hermes is busy. A short status question is answered and not queued."
 author: Adam Frantz
 provides_hooks:
   - pre_gateway_dispatch

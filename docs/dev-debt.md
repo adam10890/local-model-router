@@ -108,19 +108,25 @@ The rule that makes every agent read and pay this ledger lives in the root
 ### D5. WhatsApp receipt acks end to end
 
 - **Owed by:** PR #69, merged 2026-12-12 by Adam's decision.
-- **Why open:** the plugin was installed and registered on the PC, and its
-  logic was tested against a fake gateway that uses Hermes v0.23.5's
-  signatures. No WhatsApp message was sent through it.
+- **Why open:** a live busy query on the initial #80 revision skipped the
+  queue without a stale turn. Recheck the revised plugin with a clean session
+  after approved deployment. Synthetic tests cover failed delivery and scope.
 - **Needs:** the PC's Hermes gateway with the plugin enabled, WhatsApp, and
   `busy_input_mode: queue`.
 - **Check:**
   1. Send a DM while Hermes is idle. Pass: "מתחיל לעבוד" arrives first, then
      the answer, with no tool-step messages.
-  2. While it works, send two messages less than a second apart. Pass: one
-     "נוסף לרשימת המשימות", and both are handled after the current task.
-  3. Send `/status`. Pass: no receipt.
-  4. Pass: `logs/agent.log` has no `whatsapp-receipt-acks: skipped` warning.
-     That warning means a private gateway API changed.
+  2. While it works, send a message that is not a status question. Pass: one
+     Hebrew status (elapsed time, and either the current tool or "מתחיל עכשיו")
+     plus "נוסף לרשימת המשימות", and that message is handled after the current
+     task. A second message less than a second later adds no extra receipt.
+  3. Send "מה המצב?". Pass: a status reply, and that question is not answered
+     again as its own turn after the current task.
+  4. Send `/status`. Pass: no receipt.
+  5. Pass: `logs/agent.log` has no `whatsapp-receipt-acks: skipped` or
+     `status unavailable` warning. That warning means a private gateway API changed.
+  6. Confirm that a status caption does not swallow an attachment and a second
+     session's tools stay private. Expect one final answer per actual task.
 
 ### D6. Live Hermes pin during a Pi fanout
 
