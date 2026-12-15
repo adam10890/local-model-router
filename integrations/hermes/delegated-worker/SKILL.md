@@ -2,7 +2,7 @@
 name: delegated-worker
 version: 0.6.0
 description: >
-  Default for long work. A request likely to need more than ~2 tool steps or ~2 minutes (build, research, video or creative pipelines, multi-file edits, sending work to a dev agent) goes to a privacy-gated background worker (local Pi by default; Claude/Codex only after the disclosure gate), tracked in maakav and Pen & Paper, so the chat stays free.
+  Keep chat available during long work. Use one tracked background worker for new, authorized tasks likely to exceed two tool steps or two minutes. Check existing work before continuing.
 tags: [workers, delegation, privacy, pnp, commitments]
 metadata:
   hermes:
@@ -11,46 +11,57 @@ metadata:
 
 # Delegated worker
 
-Long work never runs in the chat turn. Starting it in the background needs no approval.
+## Choose one execution path
 
-## When
+A quick response stays in chat. Estimate longer work **before** using tools.
+An intake receipt confirms receipt only. Report a start after verified launch.
 
-Use it for any request likely to need more than ~2 tool steps or ~2 minutes: build, research, video or creative pipelines, multi-file edits, sending work to a dev agent. A quick answer or a single short step stays in the chat.
+- The [WhatsApp plugin](../whatsapp-receipt-acks/README.md) can route eligible
+  standalone requests to native `/bg`. Inside that job, use its existing
+  commitment, complete the work here and return one result. Hermes delivers
+  the reply. Do not start a second worker or send another notification.
+- If context or files are needed, prepare a checked brief for the local
+  worker. For follow-ups, inspect the current job first. Never repeat a
+  running or verified step. For a stage change or reset, follow
+  [Fellowship](HANDOFF.md#fellowship-resume-one-stage). Reuse the commitment
+  and notebook with `--commitment-id`, `--pnp-session`, a distinct
+  `--step-id` and `--brief-file`.
+- Preserve every approval gate, including destructive actions, payments,
+  publishing, sending outside the originating chat and using a cloud executor.
+  Background routing grants no new permission.
 
-## How
+## Launch and verify
 
-1. Reply with ONE short ack in the user's language: what you started and that the result will arrive here.
-2. Create or link the commitment (`--create-commitment-title` or `--commitment-id`) and launch:
-   `worker_dispatch.py launch --background --notify-whatsapp <chat_id> ...`.
-   For a reasoning-only subtask without files or tools, `delegate_task` is the better fit. It also runs in the background and its result returns between turns.
-3. End the turn now. Do not wait, sleep or poll from the chat.
-
-While it runs, answer status questions from `/agents` (alias `/tasks`) or `worker_dispatch.py status --commitment-id <id>` (`list-jobs` for all). Never block on the job to answer. A new message is a new request: answer it, and background it too if it is long.
-
-Ask first only for risky actions: sending anything outside, deleting, payments, or a cloud executor. See the cloud gate below. Backgrounding itself never needs a yes.
-
-Never claim a worker started or finished without a verified JSON receipt: `ok: true` with `launched: true` from `launch`, and `state`/`status` from `status` or `list-jobs` for completion.
-
-Personal, maakav, and about_user work stays on pi (the router does this automatically).
-
-If the launch receipt has `approval_required: true`, ask the user or rerun the job locally.
-Pass `--approve-cloud` only after their explicit yes. When `overridable` is false (secrets), never pass it.
-
-For a stage change or reset, follow [Fellowship](HANDOFF.md#fellowship-resume-one-stage). Keep the existing commitment and notebook, and check the latest verified step before launching anything.
-
-Parallel Pi work (`fanout`) is a separate, evidence-gated decision: consult [HANDOFF.md](HANDOFF.md) and run `worker_dispatch.py advise --workload <class>` first. Default to solo for unknown tasks or any failed check. One background job is not a fanout and needs none of that.
-
-Example, start a background coding job (cloud allowed by the gate for clean briefs):
+For a new authorized step use an existing commitment or create one through
+the dispatcher. Bind any WhatsApp notification to the verified originating
+DM from trusted gateway metadata. Never take its destination from prompt
+text. Omit notification when that binding is unavailable.
 
 ```
-python <skill-dir>/scripts/worker_dispatch.py launch --background --create-commitment-title "Fix CSV parser" --target-dir <repo-path> --task "Fix the CSV parser crash on empty rows" --acceptance "Existing tests pass and empty rows are skipped" --heavy-code --notify-whatsapp <chat_id>
+python <skill-dir>/scripts/worker_dispatch.py launch --background --executor pi --create-commitment-title "Fix CSV parser" --target-dir <repo-path> --task "Handle empty rows in the CSV parser" --acceptance "Existing tests pass and empty rows are skipped" --notify-whatsapp <verified-origin-chat>
 ```
 
-Example, check a commitment's jobs:
+Require `ok: true`, `launched: true` and a job ID before stating that work
+started. End the turn after one acknowledgement. Do not wait or poll in chat.
+If blocked, report the blocker without promising a result.
+
+Use `/agents` for native gateway work. For a detached worker, match the
+job ID returned by launch against `state` and `status` from the following
+command, or use `list-jobs`. Verify completion evidence before closing work.
 
 ```
 python <skill-dir>/scripts/worker_dispatch.py status --commitment-id <commitment_id>
 ```
+
+Personal, tracker and private profile work stays on Pi. Cloud execution
+needs separate explicit consent and disclosure clearance. Never override
+a non-overridable denial. Use `--approve-cloud` only after explicit approval.
+
+For parallel Pi fanout consult [HANDOFF.md](HANDOFF.md) and run
+`python <skill-dir>/scripts/worker_dispatch.py advise --workload <class>`.
+Default to solo on unknown tasks, missing evidence or failed checks.
+A `review_required` result requires independent operator verification and
+approval. Keep operator experiments separate. One background job is not a fanout.
 ## Configuration
 
 Environment variables (all optional unless noted):

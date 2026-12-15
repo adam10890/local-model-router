@@ -1,16 +1,24 @@
 """WhatsApp receipt acks: one short message when Hermes picks up a task, and a
 live status when a message arrives while Hermes is busy (queue mode).
 
-A short status question is answered and not queued. Every other message is
-left for Hermes. No per-step tool messages.
+An idle, self-contained long request can enter Hermes' native /bg command.
+Only a confirmed busy status answer consumes a question.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
+import json
 import logging
+import os
+import re
+import subprocess
+import sys
 import time
+from collections import deque
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +48,113 @@ _STATUS_QUERIES = frozenset({
 _last_queued_ack: dict[str, float] = {}
 _last_status_ack: dict[str, float] = {}
 _tasks: set[asyncio.Task] = set()
+
+# An estimate at admission. Never restart a foreground turn after tool effects.
+_LONG_TASK = re.compile(
+    r"^(?:(?:please|בבקשה)\s+)?(?:"
+    r"(?:research|investigate|conduct (?:a )?(?:study|research)|do (?:a )?(?:deep )?research|"
+    r"תחקור|חקור|(?:תעשה|תבצע|ערוך|בצע|עשה|תערוך) (?:לי )?מחקר|תבדוק לעומק)|"
+    r"(?:build|implement|refactor|create|produce|render|תבנה|תממש|תיצור|תפיק|צור|בנה) "
+    r"(?:לי )?(?:(?:a|an|the) )?(?:video|application|app|website|pipeline|multi-file|"
+    r"סרטון|סרט|אתר|מערכת|אפליקציה))\s+\S", re.I
+)
+_ESTIMATE = re.compile(
+    r"(?:\b(?:for|in|takes?|במשך|למשך)\s+|\bב[- ]?)(\d{1,5})\s*"
+    r"(?:tool steps?|steps?|minutes?|mins?|שלבים|צעדים|דקות)\b", re.I
+)
+_FOLLOW_UP = re.compile(
+    r"\b(?:this|that|these|it|previous|above|continue|again|foreground|in chat|"
+    r"(?:do not|don't|avoid|without)\b[^\n]*\bbackground|"
+    r"זה|זאת|הזה|הזאת|הקודם|הקודמת|שוב|תמשיך|כמו קודם|אותו|אותה|"
+    r"(?:לא|בלי|אל)\b[^\n]*\bב?רקע|בשיחה הנוכחית)\b", re.I
+)
+# Coalesce recent duplicate callbacks without retaining chat IDs or text.
+_background_keys: deque[str] = deque(maxlen=512)
+
+
+def _likely_long(text: str) -> bool:
+    if _FOLLOW_UP.search(text) or text.startswith(("/", ">", "_", "`")):
+        return False
+    if _LONG_TASK.match(text):
+        return True
+    steps = re.findall(r"(?m)^\s*(\d+)[.)]\s+\S", text)
+    if steps[:3] == ["1", "2", "3"] and re.search(
+        r"(?im)^\s*1[.)]\s+(?:check|compare|build|test|run|find|read|research|"
+        r"תבדוק|תשווה|תבנה|תריץ|תמצא|תקרא|תחקור|תעשה|תכין|בדוק|השווה)\s", text
+    ):
+        return True
+    return bool(
+        re.match(r"^(?:please |בבקשה )?(?:run|build|implement|check|test|analyze|compare|"
+                 r"תבצע|תבדוק|תנתח|תשווה|תריץ|תעשה|תכין|תבנה|בדוק|השווה)\s+", text, re.I)
+        and any(int(n) > 2 for n in _ESTIMATE.findall(text))
+    )
+
+
+def _capture_request(text: str, key: str) -> str | None:
+    """Use the dashboard's verified add command. Keep message text off argv."""
+    home = Path(__file__).resolve().parents[2]  # <home>/plugins/<name>/__init__.py
+    cli = Path(os.environ.get("MAAKAV_PY") or home / "skills/personal-dashboard/scripts/maakav.py")
+    if not cli.is_file():
+        return None
+    result = subprocess.run(
+        [sys.executable, "-I", "-c",
+         "import runpy,sys; sys.argv=sys.argv[1:]+['--title',sys.stdin.buffer.read().decode('utf-8')];"
+         "runpy.run_path(sys.argv[0],run_name='__main__')",
+         str(cli), "add", "--idempotency-key", key],
+        input=" ".join(text.split())[:160].encode("utf-8"), capture_output=True, timeout=10,
+    )
+    if result.returncode:
+        return None
+    receipt = json.loads(result.stdout)
+    if not isinstance(receipt, dict):
+        return None
+    cid = receipt.get("commitment_id")
+    if (receipt.get("ok") is True and receipt.get("verified") is True
+            and receipt.get("status") in {"planned", "active", "in_progress", "partially_completed"}
+            and receipt.get("idempotency_key") == key and isinstance(cid, str)
+            and re.fullmatch(r"[\w-]+", cid)):
+        return cid
+    return None
+
+
+async def _background_route(event, gateway, session_key, text, busy):
+    """Rewrite once through normal command authorization, never spawn here."""
+    message_id = getattr(event, "message_id", None)
+    if (not message_id or not session_key or not getattr(event, "allow_gateway_control", False)
+            or getattr(event.source, "profile_route_rejected", False)
+            or getattr(event.source, "is_bot", False) or getattr(event.source, "profile", None)
+            or getattr(event, "reply_to_message_id", None) or getattr(event, "reply_to_text", None)
+            or getattr(event, "prompt_response", None) or not _plain_text(event)
+            or not _likely_long(text)):
+        return None
+    key = "wa-bg-" + hashlib.sha256(f"{session_key}\0{message_id}".encode()).hexdigest()
+    if key in _background_keys:
+        return {"action": "skip", "reason": "duplicate-background-message"}
+    if busy or not callable(getattr(gateway, "_handle_background_command", None)):
+        return None
+    access = getattr(gateway, "_slash_access_reply", None)
+    if not callable(access) or await access(event.source, "bg", text) is not None:
+        return None
+    if key in _background_keys:
+        return {"action": "skip", "reason": "duplicate-background-message"}
+    _background_keys.append(key)
+    cid = None
+    try:
+        cid = await asyncio.to_thread(_capture_request, text, key)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    finally:
+        if not cid and key in _background_keys:
+            _background_keys.remove(key)
+    if not cid:
+        logger.warning("whatsapp-receipt-acks: unverified commitment, keeping normal dispatch")
+        return None
+    prompt = (
+        f"[Existing commitment {cid}] Work on this request here. Do not launch a second job "
+        "or send a separate reply. Preserve all approval requirements. Return the result here.\n"
+        + text
+    )
+    return {"action": "rewrite", "text": "/bg " + prompt}
 
 
 def _is_whatsapp(source) -> bool:
@@ -286,6 +401,9 @@ async def on_dispatch(event, gateway=None, **kwargs):
         adapter = gateway._delivery_adapter_for(source)
         if adapter is None:
             return None
+        route = await _background_route(event, gateway, session_key, text, busy)
+        if route:
+            return route  # /bg supplies both the launch acknowledgement and final answer.
         now = time.monotonic()
         reply = START_TEXT
         status_key = None

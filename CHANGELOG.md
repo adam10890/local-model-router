@@ -6,6 +6,10 @@ All notable changes to this project are documented here.
 
 ### Changed
 
+- WhatsApp receipts 0.3.0 can route new, self-contained long work through
+  Hermes `/bg` at intake. The delegated-worker skill 0.6.0 documents local
+  handoff, status and continuation. Package version `0.27.2`.
+
 - The WhatsApp receipt plugin answers a busy session with a live Hebrew status
   (elapsed time, current tool, step, last activity, background workers). A short
   text-only status question skips the queue on confirmed delivery. Reports
@@ -25,6 +29,8 @@ All notable changes to this project are documented here.
 
 ### Fixed
 
+- Refresh a detached worker's result if it exits during the status check.
+
 - A Hermes prompt too large for the CPU window no longer gets a final 400 while a Studio
   lease holds the GPU. It waits for the lease to end and runs on the GPU, or gets a
   retryable 503 `gpu_leased_by_studio`. The wait is one budget for the request:
@@ -37,7 +43,6 @@ All notable changes to this project are documented here.
 
 ### Documentation
 
-- Hermes delegated-worker skill `0.6.0`: long work (more than about 2 tool steps or 2 minutes) is acknowledged in one line and launched in the background, so the chat stays free. Approval is asked only for risky actions. Documentation only.
 - Router hardening proposals: `docs/proposals/router-hardening-2026-12.md`, Proposed ADR-0029, ADR-0030 and ADR-0031, queue entry Q9, a token-estimate measurement script, and three strict expected-failure tests. No runtime behavior changed.
 
 ### Security

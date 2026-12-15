@@ -1,6 +1,6 @@
 name: whatsapp-receipt-acks
-version: 0.2.0
-description: "WhatsApp receipts: 'מתחיל לעבוד' when Hermes is idle, and a live Hebrew status when a message arrives while Hermes is busy. A short status question is answered and not queued."
+version: 0.3.0
+description: "WhatsApp receipts, scoped busy status and native background routing for self-contained long requests."
 author: Adam Frantz
 provides_hooks:
   - pre_gateway_dispatch

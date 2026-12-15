@@ -1,16 +1,15 @@
-# Long work goes to the background by default
-
-Skill version `0.6.0`. Documentation only. No package or runtime change.
+# Background routing for long WhatsApp work
 
 ## Changed
 
-- `integrations/hermes/delegated-worker/SKILL.md` is now the default for long
-  work: a request likely to need more than about 2 tool steps or 2 minutes is
-  acknowledged in one line, launched with `worker_dispatch.py launch --background
-  --notify-whatsapp` (or `delegate_task` for a reasoning-only subtask), and the
-  turn ends at once. Status questions are answered from `/agents` or the
-  dispatch `status`, never by blocking on the job.
-- Approval is asked only for risky actions (sending outside, deleting, payments,
-  a cloud executor). Backgrounding itself needs none.
-- Removed the overlapping "chat thin" and "authorized new background step"
-  wording. Pi fanout keeps its separate evidence gate in `HANDOFF.md`.
+- Package 0.27.2, WhatsApp receipt plugin 0.3.0 and delegated-worker skill
+  0.6.0. Eligible standalone long requests in an idle DM use native Hermes
+  background dispatch after commitment verification. Existing commands,
+  replies and attachments stay in their original lane.
+- Update the plugin and skill separately. Preserve the local skill settings
+  and restart the gateway only with operator approval.
+
+## Fixed
+
+- A detached worker that exits during a status check can now report the
+  final receipt immediately instead of temporarily appearing dead.
