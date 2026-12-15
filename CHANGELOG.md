@@ -6,6 +6,10 @@ All notable changes to this project are documented here.
 
 ### Changed
 
+- WhatsApp receipts 0.3.0 can route new, self-contained long work through
+  Hermes `/bg` at intake. The delegated-worker skill 0.6.0 documents local
+  handoff, status and continuation. Package version `0.27.2`.
+
 - The WhatsApp receipt plugin answers a busy session with a live Hebrew status
   (elapsed time, current tool, step, last activity, background workers). A short
   text-only status question skips the queue on confirmed delivery. Reports
@@ -24,6 +28,8 @@ All notable changes to this project are documented here.
   measurements and matched cache observations do not change live dispatch.
 
 ### Fixed
+
+- Refresh a detached worker's result if it exits during the status check.
 
 - A Hermes prompt too large for the CPU window no longer gets a final 400 while a Studio
   lease holds the GPU. It waits for the lease to end and runs on the GPU, or gets a

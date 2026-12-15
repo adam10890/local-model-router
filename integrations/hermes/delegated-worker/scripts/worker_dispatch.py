@@ -648,6 +648,12 @@ def read_jobs(root=None, *, now_s=None, alive=None):
             result = _read_json(directory / "result.json")
             lease = _read_json(directory / "lease.json")
             state = _job_state(manifest, result, lease, moment, alive)
+            # A detached runner can publish its atomic result and exit while
+            # the OS checks the PID. Prefer the final receipt in this same poll.
+            if state == "dead" and not result and manifest.get("runner_pid"):
+                result = _read_json(directory / "result.json")
+                if result and result.get("status"):
+                    state = str(result["status"])
             row = {**manifest, **(result or {})}
             row["state"] = state
             row["job_dir"] = str(directory)

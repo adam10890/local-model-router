@@ -127,6 +127,11 @@ The rule that makes every agent read and pay this ledger lives in the root
      `status unavailable` warning. That warning means a private gateway API changed.
   6. Confirm that a status caption does not swallow an attachment and a second
      session's tools stay private. Expect one final answer per actual task.
+  7. After an approved #78 deployment, send a new standalone research request
+     in an idle default-profile DM. Verify one commitment and one native
+     background launch. While it runs, check `/agents` and ask a short unrelated
+     question. Expect a foreground answer before a single background result.
+     Verify an attached or quoted follow-up stays in the original chat.
 
 ### D6. Live Hermes pin during a Pi fanout
 

@@ -80,6 +80,13 @@ class Gateway:
     def _delivery_adapter_for(self, source):
         return self.adapter
 
+    async def _slash_access_reply(self, source, command, text):
+        assert command == "bg"
+        return None
+
+    async def _handle_background_command(self, event):
+        raise AssertionError("only Hermes can dispatch a rewritten command")
+
     def _peek_session_state(self, key):
         self.seen_key = key
         if self.peek_boom:
@@ -111,6 +118,7 @@ def _run(gateway, *events):
 def _clear_receipt_clocks():
     acks._last_queued_ack.clear()
     acks._last_status_ack.clear()
+    acks._background_keys.clear()
     yield
     acks._last_queued_ack.clear()
     acks._last_status_ack.clear()
@@ -366,3 +374,149 @@ def test_less_than_a_minute_and_unbounded_step(monkeypatch):
     assert "עובד כבר פחות מדקה." in text
     assert "שלב 3." in text
     assert "כלי נוכחי" not in text
+
+
+def _request(text="Research three database engines and compare benchmarks"):
+    event = _event(text)
+    event.message_id = "demo"
+    event.allow_gateway_control = True
+    return event
+
+
+@pytest.mark.parametrize("text", [
+    "תעשה לי מחקר על גיבוי קבצים מקומי",
+    "תיצור לי סרטון על עצים",
+    "Build a website for a fictional library",
+    "Check all stages in 3 steps",
+    "Run the benchmark for 3 minutes",
+    "תבדוק את התהליך במשך 5 דקות",
+    "1. Compare storage options\n2. Read the specs\n3. Write a report",
+])
+def test_idle_long_work_is_rewritten_once_after_verified_capture(monkeypatch, text):
+    captured = []
+
+    def capture(task, key):
+        captured.append((task, key))
+        return "demo-id"
+
+    monkeypatch.setattr(acks, "_capture_request", capture)
+    gateway = Gateway()
+    first, replay = _run(gateway, _request(text), _request(text))
+    assert first["action"] == "rewrite"
+    assert first["text"].startswith("/bg ") and first["text"].endswith(text)
+    assert "demo-id" in first["text"] and len(captured) == 1
+    assert captured[0][0] == text and captured[0][1].startswith("wa-bg-")
+    assert replay["action"] == "skip"
+    assert not gateway.adapter.sent
+
+
+@pytest.mark.parametrize("text", [
+    "Check results in 2 steps", "Run the check for 2 minutes",
+    "Check logs from the last 10 minutes", "תבדוק את זה במשך 5 דקות",
+    "Research this again", "What is research?", "מה המצב?",
+    "Research three options but do not run in the background",
+    "תעשה מחקר על אחסון אבל לא ברקע",
+    "1. Red\n2. Green\n3. Blue", "/bg research a topic", "/agents", "/btw hello",
+    "/approve", "/new", "/status", "/stop",
+])
+def test_short_followups_and_explicit_commands_are_untouched(monkeypatch, text):
+    monkeypatch.setattr(acks, "_capture_request", lambda *_: pytest.fail("unexpected capture"))
+    gateway = Gateway()
+    assert _run(gateway, _request(text)) == [None]
+    assert len(gateway.adapter.sent) == (0 if text.startswith("/") else 1)
+
+
+@pytest.mark.parametrize("case", [
+    "internal", "group", "busy", "unauthorized", "reply", "photo", "bot", "profile",
+    "literal", "no_id", "no_bg", "denied", "no_adapter",
+])
+def test_background_admission_guards(monkeypatch, case):
+    gateway = Gateway(busy=case == "busy", authorized=case != "unauthorized")
+    event = _request()
+    monkeypatch.setattr(acks, "_capture_request", lambda *_: pytest.fail("unexpected capture"))
+    if case == "internal":
+        event.internal = True
+    elif case == "group":
+        event.source.chat_type = "group"
+    elif case == "reply":
+        event.reply_to_message_id = "prior"
+    elif case == "photo":
+        event.media_urls = ["photo"]
+    elif case == "bot":
+        event.source.is_bot = True
+    elif case == "profile":
+        event.source.profile = "other"
+    elif case == "literal":
+        event.allow_gateway_control = False
+    elif case == "no_id":
+        event.message_id = None
+    elif case == "no_bg":
+        gateway._handle_background_command = None
+    elif case == "denied":
+        async def denied(*_args):
+            return "denied"
+        gateway._slash_access_reply = denied
+    elif case == "no_adapter":
+        gateway.adapter = None
+    assert _run(gateway, event) == [None]
+
+
+def test_slow_capture_does_not_block_chat_or_duplicate_work(monkeypatch):
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def capture(task, key):
+        calls.append(key)
+        started.set()
+        assert release.wait(timeout=5)
+        return "demo-id"
+
+    monkeypatch.setattr(acks, "_capture_request", capture)
+    gateway = Gateway()
+
+    async def check():
+        work = asyncio.create_task(acks.on_dispatch(_request(), gateway))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            assert not work.done()
+            assert await acks.on_dispatch(_event("/agents"), gateway) is None
+            assert await acks.on_dispatch(_event("מה המצב?"), gateway) is None
+            assert (await acks.on_dispatch(_request(), gateway))["action"] == "skip"
+        finally:
+            release.set()
+        assert (await work)["action"] == "rewrite"
+        assert len(calls) == 1
+
+    asyncio.run(check())
+
+
+def test_failed_tracker_keeps_normal_dispatch(monkeypatch):
+    gateway = Gateway()
+    monkeypatch.setattr(acks, "_capture_request", lambda *_: None)
+    assert _run(gateway, _request()) == [None]
+    assert gateway.adapter.sent == [("c1", acks.START_TEXT)]
+    assert not acks._background_keys
+
+
+def test_tracker_checks_receipt_key_and_keeps_text_off_argv(tmp_path, monkeypatch):
+    tracker = tmp_path / "cli.py"
+    tracker.write_text(
+        "import json,sys\n"
+        "assert sys.argv[1:3] == ['add', '--idempotency-key']\n"
+        "assert sys.argv[4:] == ['--title', 'synthetic text']\n"
+        "print(json.dumps(dict(ok=True, verified=True, idempotency_key='demo-key', "
+        "commitment_id='demo-id', status='planned')))\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("MAAKAV_PY", str(tracker))
+    run = acks.subprocess.run
+
+    def checked(argv, **kwargs):
+        assert "synthetic" not in str(argv)
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(acks.subprocess, "run", checked)
+    assert acks._capture_request("synthetic text", "demo-key") == "demo-id"
+    assert acks._capture_request("synthetic text", "different-key") is None

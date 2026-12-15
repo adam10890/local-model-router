@@ -450,6 +450,24 @@ def test_unreadable_manifest_is_a_lower_bound_and_dead_is_not_running(
     assert "result.json" not in os.listdir(dead)
 
 
+def test_detached_runner_finishes_during_pid_check(tmp_path):
+    (tmp_path / "manifest.json").write_text(
+        json.dumps({"job_id": "test", "state": "running", "runner_pid": 101}),
+        encoding="utf-8",
+    )
+
+    def finish(pid):
+        assert pid == 101
+        (tmp_path / "result.json").write_text(
+            json.dumps({"status": "done", "maakav_ok": True}), encoding="utf-8"
+        )
+        return False
+
+    jobs, _ = worker_dispatch.read_jobs(tmp_path, alive=finish)
+    assert jobs[0]["state"] == "done"
+    assert jobs[0]["maakav_ok"] is True
+
+
 def test_stop_job_updates_the_tracker(tmp_path, monkeypatch):
     monkeypatch.setenv("WORKER_JOBS_DIR", str(tmp_path))
     job = tmp_path / "abc"
