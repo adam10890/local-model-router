@@ -1,9 +1,11 @@
 """A Hermes prompt the CPU cannot take waits out a Studio lease instead of failing."""
 
 import asyncio
+import json
 import threading
 import time
 
+import aiohttp
 import httpx
 import pytest
 from starlette.testclient import TestClient
@@ -344,3 +346,216 @@ def test_new_lease_after_admission_releases_the_permit(tmp_path, monkeypatch):
     assert waits[1] < waits[0] - 0.2
     assert queue_during_second == [0]
     assert "http://localhost:18888/v1/chat/completions" in [call["args"][0] for call in calls]
+
+
+def _install_stream_upstream(monkeypatch, calls):
+    """Upstream that serves both a JSON completion and an SSE stream."""
+
+    class Chunks:
+        def __init__(self, text):
+            line = "data: " + json.dumps(
+                {"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]}
+            ) + "\n\n"
+            self._chunks = [line.encode(), b"data: [DONE]\n\n"]
+
+        async def iter_chunked(self, _size):
+            for chunk in self._chunks:
+                yield chunk
+
+    class UpstreamResponse:
+        status = 200
+
+        def __init__(self, text):
+            self.content = Chunks(text)
+            self._text = text
+
+        async def json(self, content_type=None):
+            return {
+                "id": "chatcmpl-lease",
+                "choices": [{"message": {"content": self._text}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            }
+
+        async def text(self):
+            return self._text
+
+        def release(self):
+            return None
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+    class PostCall:
+        def __init__(self, response):
+            self._response = response
+
+        def __await__(self):
+            async def _ready():
+                return self._response
+
+            return _ready().__await__()
+
+        async def __aenter__(self):
+            return self._response
+
+        async def __aexit__(self, *_args):
+            return None
+
+    class Session:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def post(self, url, **kwargs):
+            calls.append({"args": (url,), "kwargs": kwargs})
+            return PostCall(UpstreamResponse("render-acked"))
+
+        async def close(self):
+            return None
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+    monkeypatch.setattr(aiohttp, "ClientSession", Session)
+
+
+def _tool_result_messages(content):
+    return [
+        {"role": "user", "content": "Start a synthetic render."},
+        {
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "submit-render",
+                "type": "function",
+                "function": {"name": "submit_render", "arguments": "{}"},
+            }],
+        },
+        {"role": "tool", "tool_call_id": "submit-render", "content": content},
+    ]
+
+
+def test_streaming_post_tool_completion_waits_then_runs_on_the_gpu(tmp_path, monkeypatch):
+    """A foreground tool-result stream survives a Studio lease and finishes on the GPU.
+
+    A short non-streaming follow-up sent while that stream is held stays on
+    the CPU. The fast 503 probe, for a completion that still targets the
+    leased GPU, is the next test.
+    """
+    app, _manager, _watcher, calls, waits = _prepare(tmp_path, monkeypatch, wait_seconds=0)
+    _install_stream_upstream(monkeypatch, calls)
+    body = {
+        "model": "local",
+        "messages": _tool_result_messages("a" * (CPU_WINDOW * 4)),
+        "stream": True,
+    }
+    probe = {
+        "model": "local",
+        "messages": _tool_result_messages("synthetic-render"),
+        "stream": False,
+    }
+
+    async def run():
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+                lease = await http.post(
+                    "/fleet/slots/slot_chat/stop", json={"reason": "studio_lease"}
+                )
+                assert lease.status_code == 200, lease.text
+                stream = asyncio.create_task(http.post(HERMES, json=body))
+                await asyncio.sleep(0.2)
+                assert not stream.done()
+                # Small non-streaming follow-up stays on the CPU and does not
+                # join the GPU wait. Task status itself is not this response.
+                status = await http.post(HERMES, json=probe)
+                assert status.status_code == 200, status.text
+                assert not stream.done()
+                started = await http.post("/fleet/slots/slot_chat/start")
+                assert started.status_code == 200, started.text
+                done = await asyncio.wait_for(stream, timeout=5)
+                return status, done
+
+    status, done = asyncio.run(run())
+
+    assert status.status_code == 200
+    assert done.status_code == 200, done.text
+    assert done.headers["content-type"].startswith("text/event-stream")
+    assert "render-acked" in done.text
+    urls = [call["args"][0] for call in calls]
+    assert urls[0] == "http://localhost:18889/v1/chat/completions"
+    assert urls[1:] == ["http://localhost:18888/v1/chat/completions"]
+    assert waits
+
+
+def test_nonstreaming_gpu_probe_returns_503_before_retry_backoff(tmp_path, monkeypatch):
+    """Hermes can probe the leased GPU with a non-streaming call and back off.
+
+    With no CPU pin the post-tool completion still targets the GPU. The 503
+    carries Retry-After and does not enter the overflow wait. Answering a
+    status question from worker state is a gateway concern, not this route.
+    """
+    from test_gpu_swap_api import _app
+
+    monkeypatch.delenv("IMPERIUM_LEASE_WAIT_SECONDS", raising=False)
+    app, manager, watcher = _app(tmp_path, monkeypatch)
+    calls = _patch_forward(monkeypatch)
+    waits = []
+    original = watcher.wait_while_leased
+
+    async def spy_wait(max_wait_seconds=None):
+        waits.append(max_wait_seconds)
+        return await original(max_wait_seconds=max_wait_seconds)
+
+    async def fake_stop(_name):
+        return True
+
+    async def fake_start(name, _config):
+        return SlotStatus(name=name, running=True, healthy=True, port=18888, host="localhost")
+
+    monkeypatch.setattr(watcher, "wait_while_leased", spy_wait)
+    monkeypatch.setattr(manager._backend, "stop_slot", fake_stop)
+    monkeypatch.setattr(manager._backend, "start_slot", fake_start)
+    client = TestClient(app)
+    lease = client.post("/fleet/slots/slot_chat/stop", json={"reason": "studio_lease"})
+    assert lease.status_code == 200, lease.text
+
+    started = time.monotonic()
+    response = client.post(
+        "/harnesses/hermes/v1/chat/completions",
+        json={
+            "model": "ornith",
+            "messages": _tool_result_messages("synthetic-render"),
+            "stream": False,
+        },
+    )
+    elapsed = time.monotonic() - started
+
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["code"] == "gpu_leased_by_studio"
+    assert response.headers["retry-after"] == "120"
+    assert elapsed < 0.5
+    assert calls == []
+    assert waits == []
+
+
+def test_status_shaped_prompt_during_the_lease_is_an_ordinary_cpu_completion(
+    tmp_path, monkeypatch
+):
+    """A short follow-up is ordinary CPU inference. It is not a task-status API.
+
+    ADR 0017 keeps task status with the executor. PR #78's gateway reads
+    dispatch status instead of blocking a turn on the router.
+    """
+    client, calls, waits = _lease_app(tmp_path, monkeypatch, wait_seconds=30)
+
+    response = _chat(client, "status")
+
+    assert response.status_code == 200, response.text
+    assert [call["args"][0] for call in calls] == ["http://localhost:18889/v1/chat/completions"]
+    assert waits == []
+    assert "gpu_leased_by_studio" not in response.text
