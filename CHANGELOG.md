@@ -22,6 +22,7 @@ All notable changes to this project are documented here.
 
 ### Documentation
 
+- Hermes delegated-worker skill `0.6.0`: long work (more than about 2 tool steps or 2 minutes) is acknowledged in one line and launched in the background, so the chat stays free. Approval is asked only for risky actions. Documentation only.
 - Router hardening proposals: `docs/proposals/router-hardening-2026-12.md`, Proposed ADR-0029, ADR-0030 and ADR-0031, queue entry Q9, a token-estimate measurement script, and three strict expected-failure tests. No runtime behavior changed.
 
 ### Security

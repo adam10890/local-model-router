@@ -76,7 +76,9 @@ Do not introduce Agent Zero imports or assumptions into this codebase.
 - `CLAUDE.md` — Claude Code entrypoint; it points back to this DOX contract.
 - `integrations/hermes/delegated-worker/` owns Pi RPC handoff and elapsed
   measurements. HANDOFF.md and handoff-policy.json define evidence for
-  recommendations. Default to solo when evidence is absent. Keep concurrent worker intervals separate from wall time.
+  recommendations. Default to solo when evidence is absent. That gate covers parallel
+  fanout only: one background job for long work needs no such evidence.
+  Keep concurrent worker intervals separate from wall time.
   Only the separate operator benchmark records pairs. Unsigned evidence
   can request human review but never authorizes dispatch.
   A completed notebook step cannot be relaunched. Only a newly admitted

@@ -1,8 +1,8 @@
 ---
 name: delegated-worker
-version: 0.5.0
+version: 0.6.0
 description: >
-  Dispatch multi-step coding/research/debug work from chat to a privacy-gated background CLI worker (local Pi by default; Claude/Codex only after the disclosure gate), tracked in maakav (personal task tracker) and Pen & Paper.
+  Default for long work. A request likely to need more than ~2 tool steps or ~2 minutes (build, research, video or creative pipelines, multi-file edits, sending work to a dev agent) goes to a privacy-gated background worker (local Pi by default; Claude/Codex only after the disclosure gate), tracked in maakav and Pen & Paper, so the chat stays free.
 tags: [workers, delegation, privacy, pnp, commitments]
 metadata:
   hermes:
@@ -11,34 +11,34 @@ metadata:
 
 # Delegated worker
 
-Keep chat thin and responsive. Do not run multi-step work in the chat.
+Long work never runs in the chat turn. Starting it in the background needs no approval.
 
-Before considering Pi fanout consult [HANDOFF.md](HANDOFF.md) and run
-`python <skill-dir>/scripts/worker_dispatch.py advise --workload <class>`.
-Default to solo for unknown tasks, missing evidence or any failed check.
-A `review_required` result requires independent operator verification and
-approval. It never authorizes automatic dispatch. Keep operator experiments
-separate. A single background job is not a fanout.
+## When
 
-For a stage change or reset, follow [Fellowship](HANDOFF.md#fellowship-resume-one-stage).
-Keep the existing commitment and notebook. Check the latest verified step
-before launching anything. A handoff alone never calls for parallel workers.
+Use it for any request likely to need more than ~2 tool steps or ~2 minutes: build, research, video or creative pipelines, multi-file edits, sending work to a dev agent. A quick answer or a single short step stays in the chat.
 
-For an authorized new background step:
+## How
 
-1. Create or link the commitment (`--create-commitment-title` or `--commitment-id`).
-2. Launch with `worker_dispatch.py launch --background`. For a continuation,
-   pass the existing `--pnp-session`, a distinct `--step-id` and a checked
-   `--brief-file`. Do not relaunch a running or completed step.
-3. Send ONE quiet start message: `[#<short_id>] <executor> started - PnP: http://127.0.0.1:8775/`
-4. Free the chat. Do not poll from chat.
+1. Reply with ONE short ack in the user's language: what you started and that the result will arrive here.
+2. Create or link the commitment (`--create-commitment-title` or `--commitment-id`) and launch:
+   `worker_dispatch.py launch --background --notify-whatsapp <chat_id> ...`.
+   For a reasoning-only subtask without files or tools, `delegate_task` is the better fit. It also runs in the background and its result returns between turns.
+3. End the turn now. Do not wait, sleep or poll from the chat.
+
+While it runs, answer status questions from `/agents` (alias `/tasks`) or `worker_dispatch.py status --commitment-id <id>` (`list-jobs` for all). Never block on the job to answer. A new message is a new request: answer it, and background it too if it is long.
+
+Ask first only for risky actions: sending anything outside, deleting, payments, or a cloud executor. See the cloud gate below. Backgrounding itself never needs a yes.
+
+Never claim a worker started or finished without a verified JSON receipt: `ok: true` with `launched: true` from `launch`, and `state`/`status` from `status` or `list-jobs` for completion.
 
 Personal, maakav, and about_user work stays on pi (the router does this automatically).
 
 If the launch receipt has `approval_required: true`, ask the user or rerun the job locally.
 Pass `--approve-cloud` only after their explicit yes. When `overridable` is false (secrets), never pass it.
 
-Never claim a worker started or finished without a verified JSON receipt: `ok: true` with `launched: true` from `launch`, and `state`/`status` from `status` or `list-jobs` for completion.
+For a stage change or reset, follow [Fellowship](HANDOFF.md#fellowship-resume-one-stage). Keep the existing commitment and notebook, and check the latest verified step before launching anything.
+
+Parallel Pi work (`fanout`) is a separate, evidence-gated decision: consult [HANDOFF.md](HANDOFF.md) and run `worker_dispatch.py advise --workload <class>` first. Default to solo for unknown tasks or any failed check. One background job is not a fanout and needs none of that.
 
 Example, start a background coding job (cloud allowed by the gate for clean briefs):
 
@@ -51,7 +51,6 @@ Example, check a commitment's jobs:
 ```
 python <skill-dir>/scripts/worker_dispatch.py status --commitment-id <commitment_id>
 ```
-
 ## Configuration
 
 Environment variables (all optional unless noted):
