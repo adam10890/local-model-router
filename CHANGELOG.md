@@ -4,6 +4,15 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- The WhatsApp receipt plugin answers a busy session with a live Hebrew status
+  (elapsed time, current tool, step, last activity, background workers). A short
+  text-only status question skips the queue on confirmed delivery. Reports
+  exclude workers from other sessions. Attachments and unconfirmed requests
+  stay with Hermes. Missing details produce a status-unavailable notice.
+  Package version `0.27.1`.
+
 ### Added
 
 - Local handoff advice checks paired speed, continuity, Pi placement and capacity.
@@ -16,6 +25,12 @@ All notable changes to this project are documented here.
 
 ### Fixed
 
+- A Hermes prompt too large for the CPU window no longer gets a final 400 while a Studio
+  lease holds the GPU. It waits for the lease to end and runs on the GPU, or gets a
+  retryable 503 `gpu_leased_by_studio`. The wait is one budget for the request:
+  a second lease after admission releases the queue permit before waiting any
+  time that is left, and a deadline that expires while the GPU slot is still
+  starting is the same retryable 503.
 - Preserve terminal notebook steps on replay. Reject a repeated single-worker launch.
 - Close Pi RPC input after a settled turn so a completed answer can exit
   cleanly on Windows instead of timing out during shutdown.

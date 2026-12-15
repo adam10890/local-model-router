@@ -1,11 +1,17 @@
 # whatsapp-receipt-acks
 
-Hermes plugin that sends two short receipt messages on WhatsApp, without bringing back the per-step tool messages:
+Hermes plugin that sends short WhatsApp receipts, without per-step tool messages:
 
 - **"מתחיל לעבוד"** when Hermes picks up a new task while idle.
-- **"נוסף לרשימת המשימות"** when a message arrives while Hermes is already busy (queue mode), so you know it was queued and not dropped. At most one such message per chat every 1.5 s, because Hermes merges same-sender texts sent within about a second into one queued turn.
+- A busy receipt includes elapsed time, current tool, step (`api_call_count/max_iterations`) and last activity. Only async delegations matching this session contribute counts and tool names. The registry does not cover all gateway background jobs, so an empty match is omitted.
+- While the agent is still starting, the status says "מתחיל עכשיו."
+- If the private gateway fields are missing, ordinary busy messages get "נוסף לרשימת המשימות". A status question gets a status-unavailable reply.
 
-It hooks `pre_gateway_dispatch`, which runs once per inbound message, including messages that arrive mid-task. The hook always returns `None`, so it never changes, drops or delays a message. It only acts on WhatsApp DMs, and it skips slash commands, internal events, and senders that are not authorized (the hook runs before auth).
+Ordinary queued receipts are debounced for 1.5 seconds per session. For 30 seconds after a confirmed status, an ordinary message gets only "נוסף לרשימת המשימות".
+
+For a plain text question ("מה המצב", "מה קורה", "סטטוס", "עדכון", "איפה אתה עומד", "status", with light punctuation), the plugin skips dispatch only after a confirmed status, including one delivered within the last 1.5 seconds. Missing adapter, unconfirmed send or a five-second timeout leaves the question with Hermes. Attachments always stay in dispatch, even with a matching caption.
+
+It hooks `pre_gateway_dispatch`, which runs once per inbound message, including messages that arrive mid-task. It only acts on WhatsApp DMs, and it skips slash commands, internal events, and senders that are not authorized (the hook runs before auth).
 
 The queued receipt assumes Hermes queues a message that arrives mid-task
 (`busy_input_mode: queue`). With `interrupt` or `steer`, that message does not
@@ -41,4 +47,6 @@ wait for the current task, and the receipt text is wrong.
 ## Test
 
 - Send a WhatsApp message while Hermes is idle: you should get "מתחיל לעבוד", then the final answer.
-- While it is still working, send another message: you should get "נוסף לרשימת המשימות", and that message is handled after the current task.
+- While it is still working, send another message that is not a status question: you should get the live status plus "נוסף לרשימת המשימות", and that message is handled after the current task.
+- Send "מה המצב?": you should get the live status only, and that question should not be answered again after the current task.
+- Send two messages less than a second apart: only one receipt.

@@ -242,6 +242,15 @@ point: `__main__.py` (`python -m local_model_router`).
   prompt that does not fit the CPU window is rejected with
   `cpu_context_exceeded`; a completion limit that does not fit is capped.
   The prompt is not trimmed. Pi stays on `slot_chat`.
+  When a Studio lease is the only hold, that prompt instead waits for the
+  lease to end (`lease_wait_seconds`, else `LEASE_WAIT_CEILING_SECONDS`) and
+  runs on the GPU. That budget is one deadline for the whole request. A later
+  ingress check, including the one after admission, spends only the time left
+  and releases the queue permit and KV booking before it waits. If the
+  deadline passes while Studio alone still keeps the CPU pin, including while
+  `start_slot` has cleared the manager lease but the backend is not healthy
+  yet, the reply is a retryable 503 `gpu_leased_by_studio` with `Retry-After`,
+  not `cpu_context_exceeded`.
   The restore may pin a GPU profile name (`local`), so `publish_hermes_gpu`
   publishes `hermes_gpu_profile` and `/slots` rows carry the loaded profile.
 - Default posture stays: no Docker socket, no container lifecycle.

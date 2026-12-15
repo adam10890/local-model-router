@@ -50,6 +50,8 @@ from .context import (
 from .capacity import CapacityRequest, context_budget
 from .fleet_manager import FleetQueue, QueueFull, identity_from_headers
 from .hermes_model_watcher import (
+    LEASE_WAIT_CEILING_SECONDS,
+    STUDIO_LEASE_RETRY_AFTER,
     describe_hermes_profile,
     hermes_profile_for_listing,
     public_hermes_model_ids,
@@ -1015,6 +1017,10 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
     route_reason_codes: list[str] = []
     swap_wait_state = {"ms": 0, "resolved": False}
     cpu_context_state = {"capped": False}
+    # One lease budget for every ingress check on this request. A later check
+    # spends only what the first wait left, so two Studio leases cannot stack
+    # past the Hermes stream watchdog.
+    lease_deadline: Optional[float] = None
 
     def fleet_headers(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         current = acquired_queue.snapshot() if acquired_queue is not None else {"queued": 0}
@@ -1141,9 +1147,40 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
             if acquired_queue is not None:
                 await acquired_queue.release()
 
+    async def release_admission() -> None:
+        """Drop the queue permit and KV booking without finishing the request."""
+        nonlocal acquired_queue, capacity_hold
+        hold = capacity_hold
+        capacity_hold = None
+        if hold is not None and ctx.capacity is not None:
+            ctx.capacity.release(hold)
+        queue = acquired_queue
+        acquired_queue = None
+        if queue is not None:
+            await queue.release()
+
+    def lease_remaining(*, arm_overflow: bool = False) -> float:
+        """Seconds left on this request's one lease budget.
+
+        The overflow path arms `lease_wait_seconds`, or the 840s ceiling when
+        that is unset. A later check, including one after admission, spends
+        only the remainder. A normal GPU ingress keeps the configured wait,
+        which is 0 unless the operator opted in.
+        """
+        nonlocal lease_deadline
+        watcher = ctx.hermes_watcher
+        configured = 0.0 if watcher is None else watcher.cfg.lease_wait_seconds
+        if lease_deadline is None:
+            full = (configured or LEASE_WAIT_CEILING_SECONDS) if arm_overflow else configured
+            lease_deadline = time.monotonic() + full
+        return max(0.0, lease_deadline - time.monotonic())
+
+    admitted_capacity: Optional[CapacityRequest] = None
+
     async def admit(lane: str, *, capacity_req: Optional[CapacityRequest] = None) -> Optional[Response]:
-        nonlocal admission_lane, admission, acquired_queue, capacity_hold
+        nonlocal admission_lane, admission, acquired_queue, capacity_hold, admitted_capacity
         admission_lane = lane
+        admitted_capacity = capacity_req
         target_queue = ctx.admission_queues.get(lane)
         try:
             if capacity_req is not None and ctx.capacity is not None:
@@ -1241,7 +1278,27 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                 headers=fleet_headers(),
             )
 
-    async def refresh_hermes_ingress(*, decision: Any = None) -> Optional[Response]:
+    async def reject_studio_lease(*, decision: Any = None) -> Response:
+        await finish(
+            "rejected",
+            error_code="gpu_leased_by_studio",
+            model=effective_model,
+            decision=decision,
+            cache_status="BYPASS",
+        )
+        return _openai_error(
+            "The chat model is borrowed by Imperium Studio and returns when the job finishes. "
+            "Retry after the given delay. Do not start the slot.",
+            "gpu_leased_by_studio",
+            503,
+            error_type="server_error",
+            extra={"hermes_gpu": ctx.hermes_watcher.snapshot() if ctx.hermes_watcher is not None else {}},
+            headers=fleet_headers({"Retry-After": str(STUDIO_LEASE_RETRY_AFTER)}),
+        )
+
+    async def refresh_hermes_ingress(
+        *, decision: Any = None, wait_for_lease: bool = True
+    ) -> Optional[Response]:
         if not hermes_request or ctx.hermes_watcher is None:
             return None
         try:
@@ -1252,13 +1309,27 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                 type(exc).__name__,
             )
         retry = ctx.hermes_watcher.retry_response()
-        if retry is not None and retry[0] == "gpu_leased_by_studio":
-            retry, waited_ms = await ctx.hermes_watcher.wait_while_leased()
-            swap_wait_state["ms"] += waited_ms
+        released_for_lease = False
+        if wait_for_lease and retry is not None and retry[0] == "gpu_leased_by_studio":
+            # A permit held across this wait blocks the next request for a
+            # second full budget. Drop it first, then spend only the time left.
+            if acquired_queue is not None or capacity_hold is not None:
+                await release_admission()
+                released_for_lease = True
+            remaining = lease_remaining()
+            if remaining > 0:
+                retry, waited_ms = await ctx.hermes_watcher.wait_while_leased(
+                    max_wait_seconds=remaining
+                )
+                swap_wait_state["ms"] += waited_ms
         if retry is not None and retry[0] == "gpu_swap_in_progress":
             retry, waited_ms = await ctx.hermes_watcher.wait_while_swapping()
             swap_wait_state["ms"] += waited_ms
         if retry is None:
+            if released_for_lease:
+                readmitted = await admit(admission_lane, capacity_req=admitted_capacity)
+                if readmitted is not None:
+                    return readmitted
             if swap_wait_state["ms"] > 0:
                 swap_wait_state["resolved"] = True
             return None
@@ -1291,37 +1362,70 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
             headers=fleet_headers(retry_headers),
         )
 
-    if hermes_request and ctx.hermes_watcher is not None:
+    def repin_hermes() -> None:
+        """Follow the Hermes pin when a trigger moved it since the request arrived."""
+        nonlocal effective_model, dedicated, pinned_slot_id, intent
         try:
-            current_connection = ctx.harness_profiles.resolve(
+            current = ctx.harness_profiles.resolve(
                 dedicated["harness_id"], dedicated["connection"]
             )
         except (HarnessConfigError, KeyError):
-            current_connection = None
-        if current_connection is not None and current_connection.model != effective_model:
-            effective_model = current_connection.model
-            dedicated = {**dedicated, "model": effective_model}
-            request.state.harness_connection = dedicated
-            body["model"] = effective_model
-            slots = ctx.observer.get_slots()
-            pinned_slot_id = _slot_id_for_model(slots, effective_model)
-            if pinned_slot_id:
-                slot = next(row for row in slots if row.get("id") == pinned_slot_id)
-                body["routing"] = {
-                    **{
-                        key: value for key, value in _dict_or_empty(body.get("routing")).items()
-                        if key in {"local_only", "privacy_mode"}
-                    },
-                    "preferred_slot": pinned_slot_id,
-                    "role": str(slot.get("role") or "chat"),
-                }
-            intent = _intent_from_chat_body(
-                body,
-                agent=agent,
-                app_id=app_id,
-                requested_model=requested_model,
-            )
+            return
+        if current.model == effective_model:
+            return
+        effective_model = current.model
+        dedicated = {**dedicated, "model": effective_model}
+        request.state.harness_connection = dedicated
+        body["model"] = effective_model
+        slots = ctx.observer.get_slots()
+        pinned_slot_id = _slot_id_for_model(slots, effective_model)
+        if pinned_slot_id:
+            slot = next(row for row in slots if row.get("id") == pinned_slot_id)
+            body["routing"] = {
+                **{
+                    key: value for key, value in _dict_or_empty(body.get("routing")).items()
+                    if key in {"local_only", "privacy_mode"}
+                },
+                "preferred_slot": pinned_slot_id,
+                "role": str(slot.get("role") or "chat"),
+            }
+        intent = _intent_from_chat_body(
+            body,
+            agent=agent,
+            app_id=app_id,
+            requested_model=requested_model,
+        )
 
+    def studio_alone_blocks_gpu() -> bool:
+        return (
+            ctx.triggers.active_holds(ctx) == ["studio_lease"]
+            and pinned_slot_id == ctx.triggers.policy.cpu_standby_slot
+        )
+
+    async def wait_out_studio_lease() -> Optional[Response]:
+        """Hold a prompt the CPU cannot take until Studio returns the GPU."""
+        watcher = ctx.hermes_watcher
+        remaining = lease_remaining(arm_overflow=True)
+        retry, waited_ms = await watcher.wait_while_leased(max_wait_seconds=remaining)
+        swap_wait_state["ms"] += waited_ms
+        # start_slot clears the manager lease before the backend is healthy, and
+        # the trigger hold drops only after that. Keep waiting for the pin, but
+        # a deadline with the hold still set is a retryable 503, not a final 400.
+        while (
+            (retry is None or retry[0] != "gpu_leased_by_studio")
+            and "studio_lease" in ctx.triggers.active_holds(ctx)
+            and lease_deadline is not None
+            and time.monotonic() < lease_deadline
+        ):
+            await asyncio.sleep(1.0)
+            swap_wait_state["ms"] += 1000
+        repin_hermes()
+        if studio_alone_blocks_gpu():
+            return await reject_studio_lease()
+        return await refresh_hermes_ingress(wait_for_lease=False)
+
+    if hermes_request and ctx.hermes_watcher is not None:
+        repin_hermes()
         targets_gpu_slot = (
             pinned_slot_id is None
             or (ctx.gpu_cfg is not None and pinned_slot_id == ctx.gpu_cfg.slot_id)
@@ -1331,38 +1435,20 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
             retry_response = await refresh_hermes_ingress()
             if retry_response is not None:
                 return retry_response
-            try:
-                post_refresh = ctx.harness_profiles.resolve(
-                    dedicated["harness_id"], dedicated["connection"]
-                )
-            except (HarnessConfigError, KeyError):
-                post_refresh = None
-            if post_refresh is not None and post_refresh.model != effective_model:
-                effective_model = post_refresh.model
-                dedicated = {**dedicated, "model": effective_model}
-                request.state.harness_connection = dedicated
-                body["model"] = effective_model
-                slots = ctx.observer.get_slots()
-                pinned_slot_id = _slot_id_for_model(slots, effective_model)
-                if pinned_slot_id:
-                    slot = next(row for row in slots if row.get("id") == pinned_slot_id)
-                    body["routing"] = {
-                        **{
-                            key: value for key, value in _dict_or_empty(body.get("routing")).items()
-                            if key in {"local_only", "privacy_mode"}
-                        },
-                        "preferred_slot": pinned_slot_id,
-                        "role": str(slot.get("role") or "chat"),
-                    }
-                intent = _intent_from_chat_body(
-                    body,
-                    agent=agent,
-                    app_id=app_id,
-                    requested_model=requested_model,
-                )
+            repin_hermes()
 
     if hermes_request:
         denied = _cap_cpu_context(ctx, body, pinned_slot_id, cpu_context_state)
+        if (
+            denied is not None
+            and ctx.hermes_watcher is not None
+            and ctx.triggers.active_holds(ctx) == ["studio_lease"]
+        ):
+            # Only a Studio lease put Hermes on the CPU, and it ends on its own.
+            held = await wait_out_studio_lease()
+            if held is not None:
+                return held
+            denied = _cap_cpu_context(ctx, body, pinned_slot_id, cpu_context_state)
         if denied is not None:
             await finish(
                 "rejected",
