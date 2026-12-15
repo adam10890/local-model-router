@@ -242,6 +242,10 @@ point: `__main__.py` (`python -m local_model_router`).
   prompt that does not fit the CPU window is rejected with
   `cpu_context_exceeded`; a completion limit that does not fit is capped.
   The prompt is not trimmed. Pi stays on `slot_chat`.
+  When a Studio lease is the only hold, that prompt instead waits for the
+  lease to end (`lease_wait_seconds`, else `LEASE_WAIT_CEILING_SECONDS`) and
+  runs on the GPU. If the lease outlasts the wait, the reply is a retryable 503
+  `gpu_leased_by_studio` with `Retry-After`.
   The restore may pin a GPU profile name (`local`), so `publish_hermes_gpu`
   publishes `hermes_gpu_profile` and `/slots` rows carry the loaded profile.
 - Default posture stays: no Docker socket, no container lifecycle.

@@ -16,6 +16,9 @@ All notable changes to this project are documented here.
 
 ### Fixed
 
+- A Hermes prompt too large for the CPU window no longer gets a final 400 while a Studio
+  lease holds the GPU. It waits for the lease to end and runs on the GPU, or gets a
+  retryable 503 `gpu_leased_by_studio`.
 - Preserve terminal notebook steps on replay. Reject a repeated single-worker launch.
 - Close Pi RPC input after a settled turn so a completed answer can exit
   cleanly on Windows instead of timing out during shutdown.
