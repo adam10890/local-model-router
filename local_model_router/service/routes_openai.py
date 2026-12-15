@@ -51,6 +51,7 @@ from .capacity import CapacityRequest, context_budget
 from .fleet_manager import FleetQueue, QueueFull, identity_from_headers
 from .hermes_model_watcher import (
     LEASE_WAIT_CEILING_SECONDS,
+    STUDIO_LEASE_RETRY_AFTER,
     describe_hermes_profile,
     hermes_profile_for_listing,
     public_hermes_model_ids,
@@ -1016,6 +1017,10 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
     route_reason_codes: list[str] = []
     swap_wait_state = {"ms": 0, "resolved": False}
     cpu_context_state = {"capped": False}
+    # One lease budget for every ingress check on this request. A later check
+    # spends only what the first wait left, so two Studio leases cannot stack
+    # past the Hermes stream watchdog.
+    lease_deadline: Optional[float] = None
 
     def fleet_headers(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         current = acquired_queue.snapshot() if acquired_queue is not None else {"queued": 0}
@@ -1142,9 +1147,40 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
             if acquired_queue is not None:
                 await acquired_queue.release()
 
+    async def release_admission() -> None:
+        """Drop the queue permit and KV booking without finishing the request."""
+        nonlocal acquired_queue, capacity_hold
+        hold = capacity_hold
+        capacity_hold = None
+        if hold is not None and ctx.capacity is not None:
+            ctx.capacity.release(hold)
+        queue = acquired_queue
+        acquired_queue = None
+        if queue is not None:
+            await queue.release()
+
+    def lease_remaining(*, arm_overflow: bool = False) -> float:
+        """Seconds left on this request's one lease budget.
+
+        The overflow path arms `lease_wait_seconds`, or the 840s ceiling when
+        that is unset. A later check, including one after admission, spends
+        only the remainder. A normal GPU ingress keeps the configured wait,
+        which is 0 unless the operator opted in.
+        """
+        nonlocal lease_deadline
+        watcher = ctx.hermes_watcher
+        configured = 0.0 if watcher is None else watcher.cfg.lease_wait_seconds
+        if lease_deadline is None:
+            full = (configured or LEASE_WAIT_CEILING_SECONDS) if arm_overflow else configured
+            lease_deadline = time.monotonic() + full
+        return max(0.0, lease_deadline - time.monotonic())
+
+    admitted_capacity: Optional[CapacityRequest] = None
+
     async def admit(lane: str, *, capacity_req: Optional[CapacityRequest] = None) -> Optional[Response]:
-        nonlocal admission_lane, admission, acquired_queue, capacity_hold
+        nonlocal admission_lane, admission, acquired_queue, capacity_hold, admitted_capacity
         admission_lane = lane
+        admitted_capacity = capacity_req
         target_queue = ctx.admission_queues.get(lane)
         try:
             if capacity_req is not None and ctx.capacity is not None:
@@ -1242,6 +1278,24 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                 headers=fleet_headers(),
             )
 
+    async def reject_studio_lease(*, decision: Any = None) -> Response:
+        await finish(
+            "rejected",
+            error_code="gpu_leased_by_studio",
+            model=effective_model,
+            decision=decision,
+            cache_status="BYPASS",
+        )
+        return _openai_error(
+            "The chat model is borrowed by Imperium Studio and returns when the job finishes. "
+            "Retry after the given delay. Do not start the slot.",
+            "gpu_leased_by_studio",
+            503,
+            error_type="server_error",
+            extra={"hermes_gpu": ctx.hermes_watcher.snapshot() if ctx.hermes_watcher is not None else {}},
+            headers=fleet_headers({"Retry-After": str(STUDIO_LEASE_RETRY_AFTER)}),
+        )
+
     async def refresh_hermes_ingress(
         *, decision: Any = None, wait_for_lease: bool = True
     ) -> Optional[Response]:
@@ -1255,13 +1309,27 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
                 type(exc).__name__,
             )
         retry = ctx.hermes_watcher.retry_response()
+        released_for_lease = False
         if wait_for_lease and retry is not None and retry[0] == "gpu_leased_by_studio":
-            retry, waited_ms = await ctx.hermes_watcher.wait_while_leased()
-            swap_wait_state["ms"] += waited_ms
+            # A permit held across this wait blocks the next request for a
+            # second full budget. Drop it first, then spend only the time left.
+            if acquired_queue is not None or capacity_hold is not None:
+                await release_admission()
+                released_for_lease = True
+            remaining = lease_remaining()
+            if remaining > 0:
+                retry, waited_ms = await ctx.hermes_watcher.wait_while_leased(
+                    max_wait_seconds=remaining
+                )
+                swap_wait_state["ms"] += waited_ms
         if retry is not None and retry[0] == "gpu_swap_in_progress":
             retry, waited_ms = await ctx.hermes_watcher.wait_while_swapping()
             swap_wait_state["ms"] += waited_ms
         if retry is None:
+            if released_for_lease:
+                readmitted = await admit(admission_lane, capacity_req=admitted_capacity)
+                if readmitted is not None:
+                    return readmitted
             if swap_wait_state["ms"] > 0:
                 swap_wait_state["resolved"] = True
             return None
@@ -1328,24 +1396,32 @@ async def handle_chat_completions(ctx: RouterContext, request: Request) -> Respo
             requested_model=requested_model,
         )
 
+    def studio_alone_blocks_gpu() -> bool:
+        return (
+            ctx.triggers.active_holds(ctx) == ["studio_lease"]
+            and pinned_slot_id == ctx.triggers.policy.cpu_standby_slot
+        )
+
     async def wait_out_studio_lease() -> Optional[Response]:
         """Hold a prompt the CPU cannot take until Studio returns the GPU."""
         watcher = ctx.hermes_watcher
-        budget = watcher.cfg.lease_wait_seconds or LEASE_WAIT_CEILING_SECONDS
-        started = time.monotonic()
-        retry, waited_ms = await watcher.wait_while_leased(max_wait_seconds=budget)
+        remaining = lease_remaining(arm_overflow=True)
+        retry, waited_ms = await watcher.wait_while_leased(max_wait_seconds=remaining)
         swap_wait_state["ms"] += waited_ms
-        # The pin returns to the GPU once the slot has restarted, just after the lease ends.
+        # start_slot clears the manager lease before the backend is healthy, and
+        # the trigger hold drops only after that. Keep waiting for the pin, but
+        # a deadline with the hold still set is a retryable 503, not a final 400.
         while (
             (retry is None or retry[0] != "gpu_leased_by_studio")
             and "studio_lease" in ctx.triggers.active_holds(ctx)
-            and time.monotonic() - started < budget
+            and lease_deadline is not None
+            and time.monotonic() < lease_deadline
         ):
             await asyncio.sleep(1.0)
             swap_wait_state["ms"] += 1000
         repin_hermes()
-        # The budget above is already spent. Waiting again here would stack a
-        # second lease_wait_seconds and can blow the 900s Hermes watchdog.
+        if studio_alone_blocks_gpu():
+            return await reject_studio_lease()
         return await refresh_hermes_ingress(wait_for_lease=False)
 
     if hermes_request and ctx.hermes_watcher is not None:

@@ -10,7 +10,13 @@
   `wait_while_leased` (`lease_wait_seconds`, else the 840 s ceiling, which stays
   under the Hermes 900 s stream watchdog), then runs on the GPU model.
 - If the lease outlasts the wait, the reply is a retryable `503
-  gpu_leased_by_studio` with `Retry-After`.
+  gpu_leased_by_studio` with `Retry-After`. The same 503 is returned when the
+  deadline expires while the GPU slot is still starting: `start_slot` clears
+  the manager lease before the backend is healthy, and the Studio hold drops
+  only after that.
+- Every ingress check on that request shares one deadline. A lease that
+  appears after admission releases the queue permit and the KV booking before
+  any further wait, and that wait uses only the time left.
 - Prompts that fit the CPU window still run on the CPU. A CPU pin from any other
   hold (Pi fanout, Agent Zero, gaming) keeps the 400, because waiting would not help.
 - Removed the duplicated Hermes re-pin block in `handle_chat_completions` in
