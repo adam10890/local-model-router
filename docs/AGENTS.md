@@ -6,6 +6,9 @@ Durable documentation for operators, contributors, and coding agents.
 
 ## Ownership
 
+- `code_reviews/` holds `code-review-<YYYY-MM-DD>-pr-<N>.md` files written by the
+  `pr-review` skill (`.claude/skills/pr-review/SKILL.md`): reviewer findings plus a
+  Disposition table; rounds append. Paths repo-relative; public-repo hygiene applies.
 - `proposals/hermes-memory-layout.md` describes proposed memory boundaries only.
   Keep actual profile data and live rollout evidence private.
 

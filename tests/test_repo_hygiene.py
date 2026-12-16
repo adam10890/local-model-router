@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PLACEHOLDER_USERS = {"someone", "user", "username", "public", "default", "you", "name"}
 
 PATTERNS = {
-    "windows_user_path": re.compile(r"(?i)\b[A-Z]:\\{1,2}Users\\{1,2}([A-Za-z0-9_.-]+)"),
+    "windows_user_path": re.compile(r"(?i)(?:\b[A-Z]:|(?<![\w.])/[A-Z])[\\/]{1,2}Users[\\/]{1,2}([A-Za-z0-9_.-]+)"),
     "personal_email": re.compile(
         r"(?i)\b[\w.+-]+@(?:gmail|googlemail|outlook|hotmail|live|yahoo|icloud|walla|proton|protonmail)\.\w+"
     ),

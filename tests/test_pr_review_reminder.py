@@ -24,6 +24,7 @@ def _cmd(command: str, output: str = "") -> str:
         "gh pr create --title x",
         "git push && gh pr create --fill",
         "cd repo; gh pr create",
+        "git push; if ($?) { gh pr create --fill }",
         "GH_TOKEN=x gh pr create",
     ],
 )
@@ -35,7 +36,7 @@ def test_fires_on_pr_create(command):
     "command,output",
     [
         ("gh pr view 81", ""),
-        ("git log", "docs: run gh pr create then review"),
+        ("git log", "docs: run it\ngh pr create --fill"),
         ("grep -n 'gh pr create' SKILL.md", ""),
         ("echo `gh pr create`", ""),
     ],

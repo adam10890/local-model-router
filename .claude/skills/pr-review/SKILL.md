@@ -64,7 +64,8 @@ because they need the repo, the prior reviews, or the user.
 
 6. **Write the findings to `docs/code_reviews/code-review-<YYYY-MM-DD>-pr-<N>.md`** — otherwise the
    report dies with the agent's context and the next session cannot see what was already caught. The
-   file holds the reviewer's findings verbatim, plus a **Disposition** table where the author records,
+   file holds the reviewer's findings verbatim except that absolute paths become repo-relative
+   (`C:\Users\someone\...` placeholder for anything outside the repo), plus a **Disposition** table where the author records,
    per finding, whether it was reproduced and what was decided. A rejected finding gets a reason. A
    re-review appends its round rather than overwriting. This repo is public: the review file must
    pass `tests/test_repo_hygiene.py` like any other committed file.
@@ -116,7 +117,7 @@ the agent's standing brief already says; the spawn prompt just has to point at t
 
 | The diff touches | Ask the reviewer to probe |
 |---|---|
-| `service/` routes, auth, bind | Does every new endpoint honour bearer auth (only `/health` is open; `/setup/*` is loopback-only)? Can a public bind start without a key or the explicit no-auth acknowledgment? |
+| `service/` routes, auth, bind | Does every new endpoint honour bearer auth (`/health`, the static dashboard (`/ui`, `/ui/assets/*`, `/ui/icons/*`) and the A2A agent card are open; `/setup/*` is loopback-only)? Can a public bind start without a key or the explicit no-auth acknowledgment? |
 | `routing/`, `helpers/smart_router`, `routing/catalog` | Is every decision explainable — reason codes and warnings, no silent fallback? Is a harness pin still authoritative? Feed alias and model-name inputs from the ambiguous middle and **run** the resolver. |
 | `disclosure/`, `forward_to_upstream` | Can a new path reach an upstream without passing the gate? Does an undeclared executor still resolve to the least-trusted tier? Does any finding, log or header quote the matched text? Observe vs. `A0_LMM_ROUTER_DISCLOSURE_ENFORCE=1` both behave as claimed? |
 | `service/capacity`, `fleet_manager`, streaming (`sse_usage`) | Is an admission lane or queue slot **always** released — on exception, early return, client disconnect mid-stream, generator close? Are queues still bounded? |

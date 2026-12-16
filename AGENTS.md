@@ -100,8 +100,9 @@ Do not introduce Agent Zero imports or assumptions into this codebase.
 
 - Default bind is loopback. Public binds require an API key
   (`A0_LMM_ROUTER_API_KEY`) or an explicit no-auth acknowledgment env.
-- `/health` stays open; every other endpoint honors bearer auth when a key is
-  set.
+- `/health`, the static dashboard (`/ui`, `/ui/assets/*`, `/ui/icons/*`) and
+  `/.well-known/agent-card.json` stay open; `/setup/*` is loopback-only; every
+  other endpoint honors bearer auth when a key is set.
 - Routing decisions must stay explainable: reason codes + warnings, never
   silent fallbacks.
 - Dedicated harness paths are authoritative: one pinned model per connection,

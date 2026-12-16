@@ -1,4 +1,4 @@
-"""PostToolUse/Bash hook: after `gh pr create`, tell the agent to run the pr-review skill.
+"""PostToolUse/Bash|PowerShell hook: after `gh pr create`, tell the agent to run the pr-review skill.
 
 Filters on `tool_input.command` **only**. The PostToolUse payload also carries
 `tool_response` — the command's stdout — so a whole-payload `grep` fires on any command
@@ -29,7 +29,10 @@ import sys
 # PR. When changing this regex, sweep the NEGATIVE direction too: a sweep of invocation shapes alone
 # cannot see a false-positive regression, which is how the backtick shipped.
 #
-# So: silent on `$(…)`, backticks, `( … )`, `{ …; }`, `bash -c "…"`, `nohup`/`env` prefixes, a `then`
+# `{` IS admitted (local-model-router): the PowerShell tool's documented chaining idiom is
+# `git push; if ($?) { gh pr create }`, and that tool is also matched in settings.json.
+#
+# So: silent on `$(…)`, backticks, `( … )`, `bash -c "…"`, `nohup`/`env` prefixes, a `then`
 # or other keyword prefix, `/usr/bin/gh`, `gh.exe`, `xargs`. A false negative costs one missed
 # reminder; a false positive costs the hook's credibility, which is the only thing it has.
 #
@@ -42,7 +45,7 @@ import sys
 # format, and it fails to SILENT if either changes — trading a visible false positive for the failure
 # nothing downstream notices. (Different proposal from matching *on* `tool_response`, which is the
 # original defect described in the docstring.)
-INVOCATION = re.compile(r"(?:^|[\n;&|])\s*(?:\w+=\S*\s+)*gh\s+pr\s+create\b")
+INVOCATION = re.compile(r"(?:^|[\n;&|{])\s*(?:\w+=\S*\s+)*gh\s+pr\s+create\b")
 
 REMINDER = (
     "A pull request was just created. Invoke the `pr-review` skill now (Skill tool, "
