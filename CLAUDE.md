@@ -84,6 +84,9 @@ the current session.
 - For docs-only changes, run `git diff --check`.
 - Report the exact commands run and any skipped checks.
 
+After opening a PR, run the `pr-review` skill (`.claude/skills/pr-review/SKILL.md`)
+before reporting the PR as done; it records findings in `docs/code_reviews/`.
+
 ## Handoff
 
 Every handoff must include:

@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/pr_review_reminder.py\"",
+            "statusMessage": "Queueing PR review"
+          }
+        ]
+      }
+    ]
+  }
+}

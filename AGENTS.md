@@ -74,6 +74,9 @@ Do not introduce Agent Zero imports or assumptions into this codebase.
 - `CONTRIBUTING.md` — public Git and contribution workflow; keep it aligned
   with `docs/development/git-workflow.md`.
 - `CLAUDE.md` — Claude Code entrypoint; it points back to this DOX contract.
+- `.claude/` — Claude Code project config: the `pr-review` skill, its clean-context
+  `pr-reviewer` agent, and the hook that reminds Claude to run it after `gh pr create`.
+  Review rounds are recorded in `docs/code_reviews/`.
 - `integrations/hermes/delegated-worker/` owns Pi RPC handoff and elapsed
   measurements. HANDOFF.md and handoff-policy.json define evidence for
   recommendations. Default to solo when evidence is absent. That gate covers parallel
