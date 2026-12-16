@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PLACEHOLDER_USERS = {"someone", "user", "username", "public", "default", "you", "name"}
 
 PATTERNS = {
-    "windows_user_path": re.compile(r"(?i)\b[A-Z]:\\{1,2}Users\\{1,2}([A-Za-z0-9_.-]+)"),
+    "windows_user_path": re.compile(r"(?i)(?:\b[A-Z]:|(?<![\w.])(?:/mnt|/cygdrive)?/[A-Z])[\\/]{1,2}Users[\\/]{1,2}([A-Za-z0-9_.-]+)"),
     "personal_email": re.compile(
         r"(?i)\b[\w.+-]+@(?:gmail|googlemail|outlook|hotmail|live|yahoo|icloud|walla|proton|protonmail)\.\w+"
     ),
@@ -103,6 +103,9 @@ def test_patterns_catch_real_values_and_spare_placeholders():
     assert _leaks(r"C:\Users\alice\models") == ["windows_user_path"]
     assert _leaks(r"C:\\Users\\alice\\x") == ["windows_user_path"]
     assert _leaks(r"C:\Users\someone\models") == []
+    for path in ("C:/Users/alice/x", "/c/Users/alice/x", "/mnt/c/Users/alice/x", "/cygdrive/c/Users/alice/x"):
+        assert _leaks(path) == ["windows_user_path"], path
+    assert _leaks("/mnt/c/Users/someone/x") == []
     assert _leaks("mail alice.b@gmail.com now") == ["personal_email"]
     assert _leaks("noreply@example.invalid") == []
     assert _leaks("call 054-123-4567") == ["phone_number"]

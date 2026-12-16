@@ -11,7 +11,8 @@ terminal/process execution surface.
 
 ## Contract
 
-All routes except `/health` use the router bearer key when configured.
+All routes except `/health`, the static dashboard (`/ui`, `/ui/assets/*`, `/ui/icons/*`) and `/.well-known/agent-card.json`
+use the router bearer key when configured.
 
 | Route | Purpose |
 | --- | --- |

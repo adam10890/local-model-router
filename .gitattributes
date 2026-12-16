@@ -1,0 +1,5 @@
+# Hunk headers name the enclosing function/heading; the pr-review skill's step 2 reads them.
+# git does not pick a userdiff driver by extension, so without these lines a method inside a class
+# reports the class. An unknown driver on an old git is ignored silently.
+*.py  diff=python
+*.md  diff=markdown
