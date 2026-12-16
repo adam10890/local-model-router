@@ -1,5 +1,36 @@
 # Code review — PR #82 (`ready/pr-review-tooling`)
 
+## Round 3 — 2026-12-16, reviewed `8d805f6..bb9d433`
+
+Reviewer: `pr-reviewer` agent (now registered), scoped to round 2 dispositions plus the fix commit.
+Verdict: **mergeable as-is.** Round 2 dispositions all hold, including both declines; mutation runs
+show each regex widening now fails a test when reverted; the unauthenticated-route set was enumerated
+from `create_app` and matches every corrected doc.
+
+### Findings (verbatim, paths repo-relative)
+
+**Real defects:** none. **Risks:** none.
+
+**Nits**
+
+1. `docs/PROVIDER.md:37-38` says every endpoint outside the open set requires the bearer header;
+   `/setup/*` takes a loopback client plus `x-setup-token` instead (`service/context.py:915-925`), so
+   an integrator calling `/setup/state` with only the bearer key gets `401 invalid_setup_token`.
+2. `tests/test_repo_hygiene.py:108` — the placeholder negative for `/mnt/c/Users/someone` also passes
+   if `/mnt` matching is removed entirely; the positive asserts on line 107 cover that today.
+
+**Could not verify:** a live PowerShell-tool payload reaching the matcher; full-tree hygiene scan
+(relied on CI); routes registered only under other config flags (none found by grep).
+
+### Disposition
+
+| # | Reproduced | Decision |
+|---|---|---|
+| 1 | Yes — `setup_protected` checks loopback and `x-setup-token` only | Fixed: `docs/PROVIDER.md` names the `/setup/*` gate |
+| 2 | By reading | Declined: the positive asserts one line above fail if `/mnt` matching is removed; a negative test cannot carry both jobs |
+
+Loop stops here: verdict *merge*, no finding touches code behaviour.
+
 ## Round 2 — 2026-12-16, reviewed `55f7963..8d805f6`
 
 Reviewer: fresh clean-context `pr-reviewer` brief, scoped to round 1 dispositions plus the fix

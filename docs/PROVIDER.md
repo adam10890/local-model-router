@@ -35,7 +35,8 @@ fleet control is explicitly enabled.
   state, and auth-enabled state.
 
 When `A0_LMM_ROUTER_API_KEY` is set, every endpoint except
-`/health`, the static dashboard (`/ui`, `/ui/assets/*`, `/ui/icons/*`) and `/.well-known/agent-card.json` requires:
+`/health`, the static dashboard (`/ui`, `/ui/assets/*`, `/ui/icons/*`) and `/.well-known/agent-card.json` requires the header below
+(`/setup/*` instead takes a loopback client plus `x-setup-token`, not the bearer key):
 
 ```text
 Authorization: Bearer <key>
