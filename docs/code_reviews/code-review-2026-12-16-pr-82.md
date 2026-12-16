@@ -50,7 +50,7 @@ session; how past PRs here were opened.
 | 1 | Yes — PowerShell-shaped command produced no hook output | Fixed: matcher `Bash\|PowerShell`; `{` admitted to the boundary class with a comment; test case added |
 | 2 | Yes — routes read in both files | Fixed in `SKILL.md` and root `AGENTS.md` (real open set listed; `/setup/*` loopback-only) |
 | 3 | Yes — by reading; mutated hook fires on the new output case | Fixed: output now has a real `\n` boundary before `gh pr create` |
-| 4 | Yes — regex requires `\\` | Fixed both sides: step 6 says repo-relative paths; hygiene regex also catches `/c/Users/...` and `C:/Users/...` (full suite passes) |
+| 4 | Yes — regex requires `\\` | Fixed both sides: step 6 says repo-relative paths; hygiene regex also catches `/c/Users/<name>` and `C:/Users/<name>` (full suite passes) |
 | 5 | Yes | Fixed: `docs/AGENTS.md` Ownership entry for `code_reviews/` |
 | 6 | Not run | Declined: no realistic invocation in this repo takes these shapes; a false negative costs one missed reminder |
 | 7 | n/a | Declined: adding a `permissions.allow` entry removes a human approval gate; one prompt per review is acceptable and the founder can allow it locally |
