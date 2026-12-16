@@ -148,7 +148,7 @@ the agent's standing brief already says; the spawn prompt just has to point at t
   that look like that category and are not: **`.claude/`** (it changes how every later session
   behaves), **a `permissions.allow` entry**, and **a comment that explains why something is safe**.
 - **The reminder hook** is `.claude/hooks/pr_review_reminder.py`, wired from `.claude/settings.json`
-  (PostToolUse/Bash). It matches **`tool_input.command` only** (the payload also carries the
+  (PostToolUse, `Bash|PowerShell`). It matches **`tool_input.command` only** (the payload also carries the
   command's *output*); the match is **anchored to a command boundary**, deliberately narrower than
   the set of shell metacharacters; and the message lives in the script's `REMINDER` constant. The
   reasoning is in the script. `tests/test_pr_review_reminder.py` checks both directions; extend it
