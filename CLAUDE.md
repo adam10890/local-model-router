@@ -1,4 +1,6 @@
-# Claude Code instructions - local-model-router
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 Claude Code must treat the DOX tree as the source of truth for repository
 context.
@@ -42,6 +44,37 @@ the current session.
   and never into the open branch unless it is that branch's own queue entry.
   Ideas are worked FIFO, and an idea that advances one already queued is folded
   into that entry rather than queued behind it.
+
+## Commands
+
+- Setup: `python -m pip install -e ".[dev,mcp]"` (extras: `agents`, `docker`, `browser`).
+- All tests (hermetic, no fleet/GPU): `python -m pytest tests/ -q`
+- One test: `python -m pytest tests/test_failover_logic.py -q -k <name>`
+- Lint (CI): `ruff check local_model_router tests scripts tools`
+- ADR lint (CI): `python tools/adr.py lint --base origin/main`
+- Dashboard browser e2e: `python -m pytest tests_e2e/dashboard -q` (needs `[browser]` + `playwright install chromium`)
+- Run router: `python -m local_model_router serve` (or `START.bat`, which loads `.env` and
+  picks `conf/llama_cpp_servers.yaml`). Other subcommands: `doctor`, `config-check`,
+  `list-models`, `test-route`, `disclosure`, `mcp`.
+- Before opening a branch: `python scripts/branch_guard.py` must exit 0.
+
+## Architecture (big picture)
+
+- `service/app.py` builds one Starlette app from route modules (`routes_openai`,
+  `routes_harnesses`, `routes_fleet`, `routes_setup`, `routes_orchestrator`) sharing a
+  `RouterContext` (`service/context.py`).
+- Chat path (`routes_openai.handle_chat_completions`): resolve alias
+  (`routing/aliases`) or harness pin (`harnesses/`) or `<upstream>/<model>`
+  (`upstreams/registry`) → capability-aware ranking (`routing/catalog`) → admission
+  (`service/capacity`, `fleet_manager.FleetQueue`) → disclosure gate (`disclosure/`, at
+  the upstream choke point) → forward to llama.cpp slot or upstream, with failover.
+- `helpers/` holds config resolution (`conf_resolver`), context planning, health, and
+  opt-in lifecycle backends (`helpers/backends`, gated by
+  `A0_LMM_ROUTER_ENABLE_FLEET_CONTROL=1`).
+- OpenAI API, MCP (`mcp/`), and A2A (`a2a/`) are three surfaces over the same routing
+  engine — never duplicate policy between them.
+- Env vars use the legacy `A0_LMM_ROUTER_*` prefix; that is a name, not an Agent Zero
+  dependency.
 
 ## Verification
 
