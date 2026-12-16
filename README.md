@@ -347,7 +347,9 @@ Providers tab.
 
 - Binds to `127.0.0.1` by default.
 - Set `A0_LMM_ROUTER_API_KEY` to require `Authorization: Bearer <key>` on
-  everything except `/health`.
+  everything except `/health`, the static dashboard (`/ui`, `/ui/assets/*`, `/ui/icons/*`)
+  and `/.well-known/agent-card.json`
+  (`/setup/*` is loopback-only).
 - Public binds (anything not loopback) **refuse to start** without an API key
   unless you explicitly set `A0_LMM_ROUTER_ALLOW_PUBLIC_NO_AUTH=1`.
 - Config previews redact secrets. Prompts are not logged.
