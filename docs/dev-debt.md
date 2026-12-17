@@ -127,11 +127,14 @@ The rule that makes every agent read and pay this ledger lives in the root
      `status unavailable` warning. That warning means a private gateway API changed.
   6. Confirm that a status caption does not swallow an attachment and a second
      session's tools stay private. Expect one final answer per actual task.
-  7. After an approved #78 deployment, send a new standalone research request
-     in an idle default-profile DM. Verify one commitment and one native
-     background launch. While it runs, check `/agents` and ask a short unrelated
-     question. Expect a foreground answer before a single background result.
-     Verify an attached or quoted follow-up stays in the original chat.
+  7. The initial automatic /bg run lost its result on restart and a status
+     query reached the model while chat was idle. After approved deployment
+     of plugin 0.4.0, verify one commitment and one Kanban card for an idle
+     research request. Check status and a short unrelated question while
+     it runs. Expect the foreground reply before one background result.
+     With operator approval interrupt the test worker and restart the gateway.
+     Verify recovery from the same workspace, no repeated effects or stale
+     status answer and one result. Attachments and quotes stay in chat.
 
 ### D6. Live Hermes pin during a Pi fanout
 

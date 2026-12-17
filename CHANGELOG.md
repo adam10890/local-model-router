@@ -6,6 +6,10 @@ All notable changes to this project are documented here.
 
 ### Changed
 
+- WhatsApp receipts 0.4.0 use Hermes Kanban for recoverable automatic
+  background work, report its state even during idle chat and prioritize
+  interactive requests on the local Hermes endpoint. Package version `0.27.3`.
+
 - WhatsApp receipts 0.3.0 can route new, self-contained long work through
   Hermes `/bg` at intake. The delegated-worker skill 0.6.0 documents local
   handoff, status and continuation. Package version `0.27.2`.

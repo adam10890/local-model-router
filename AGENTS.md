@@ -115,8 +115,10 @@ Do not introduce Agent Zero imports or assumptions into this codebase.
 - The WhatsApp receipt plugin reports only delegations scoped to the current
   session. Consume plain status questions only after confirmed delivery.
   Keep media, slash commands and unconfirmed requests in gateway dispatch.
-  Route eligible idle text to native /bg only on verified commitment capture
-  and command access. Never replay an active turn or start a parallel copy.
+  Route eligible idle text to Hermes Kanban only after gateway admission,
+  command access and verified commitment capture. Create the card and reply
+  route atomically. Fence effects on retry. Preserve explicit /bg and give
+  local interactive WhatsApp requests priority over waiting workers.
 - This repository is public. Never commit personal or machine-local data:
   real user paths, emails, phone numbers, WhatsApp IDs, LAN addresses or
   machine names. Use placeholders (`C:\Users\someone`, `example.invalid`).

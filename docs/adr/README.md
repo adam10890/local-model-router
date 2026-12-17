@@ -36,3 +36,4 @@
 | 0030 | [Run admission speed gates in shadow first](0030-run-admission-speed-gates-in-shadow-first.md) | Proposed Amends [0025](0025-live-capacity-admission.md) | 2026-12-13 |
 | 0031 | [Order waiting requests by predicted work only after a replay shows a gain](0031-order-waiting-requests-by-predicted-work-after-replay.md) | Proposed Amends [0025](0025-live-capacity-admission.md) | 2026-12-13 |
 | 0032 | [Require measured end-to-end gains before automatic Pi fanout](0032-require-measured-end-to-end-gains-before-automatic-pi-fanout.md) | Proposed | 2026-12-14 |
+| 0033 | [Recover automatic WhatsApp work with Hermes Kanban](0033-recover-automatic-whatsapp-work-with-hermes-kanban.md) | Proposed | 2026-12-17 |
