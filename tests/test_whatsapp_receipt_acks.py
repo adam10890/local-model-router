@@ -81,7 +81,7 @@ class Gateway:
         return self.adapter
 
     async def _slash_access_reply(self, source, command, text):
-        assert command == "bg"
+        assert command in {"bg", "kanban"}
         return None
 
     async def _handle_background_command(self, event):
@@ -118,7 +118,7 @@ def _run(gateway, *events):
 def _clear_receipt_clocks():
     acks._last_queued_ack.clear()
     acks._last_status_ack.clear()
-    acks._background_keys.clear()
+    acks._candidates.clear()
     yield
     acks._last_queued_ack.clear()
     acks._last_status_ack.clear()
@@ -357,10 +357,11 @@ def test_repeated_status_query_still_gets_a_fresh_status(monkeypatch):
     assert all(acks.QUEUED_TEXT not in text for _, text in gateway.adapter.sent)
 
 
-def test_idle_status_question_is_unchanged():
+def test_idle_status_without_registry_does_not_invite_model_guess(monkeypatch):
+    monkeypatch.setitem(sys.modules, "hermes_cli", None)
     gateway = Gateway()
-    assert _run(gateway, _event("מה המצב?")) == [None]
-    assert gateway.adapter.sent == [("c1", acks.START_TEXT)]
+    assert _run(gateway, _event("מה המצב?")) == [_SKIP]
+    assert "לא הצלחתי לאמת" in gateway.adapter.sent[0][1]
 
 
 def test_less_than_a_minute_and_unbounded_step(monkeypatch):
@@ -383,6 +384,54 @@ def _request(text="Research three database engines and compare benchmarks"):
     return event
 
 
+async def _admit(gateway, event):
+    return await acks.after_admission(
+        session_key=gateway._session_key_for_source(event.source),
+        source=vars(event.source), message_id=event.message_id, text=event.text, platform="whatsapp",
+    )
+
+
+@pytest.fixture
+def board(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing, contextmanager
+    path = tmp_path / "board.db"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+            CREATE TABLE tasks (id INTEGER PRIMARY KEY, created_by, idempotency_key UNIQUE,
+                body, status DEFAULT 'ready', current_run_id, created_at DEFAULT 1,
+                claim_expires, consecutive_failures DEFAULT 0);
+            CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id, kind, run_id);
+            CREATE TABLE task_runs (id INTEGER PRIMARY KEY, worker_pid, worker_started_at);
+            CREATE TABLE kanban_notify_subs (task_id UNIQUE, platform, chat_id, thread_id,
+                user_id, user_id_alt, chat_type, notifier_profile, delivery_mode, created_at, last_event_id);
+        """)
+
+    @contextmanager
+    def write(conn):
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            yield
+
+    def create(conn, **kw):
+        assert kw["assignee"] == "default" and kw["workspace_kind"] == "scratch"
+        return conn.execute("INSERT INTO tasks(created_by,idempotency_key,body) VALUES "
+                            "(:created_by,:idempotency_key,:body)", kw).lastrowid
+
+    def connect(**_):
+        return closing(sqlite3.connect(path))
+
+    kb = SimpleNamespace(kanban_db_path=lambda **_: path, write_txn=write, create_task=create)
+    monkeypatch.setitem(sys.modules, "hermes_cli", SimpleNamespace(kanban_db=kb))
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", SimpleNamespace(load_config=lambda: {}))
+    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_db_connect", SimpleNamespace(connect_closing=connect))
+    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_db_dispatch",
+                        SimpleNamespace(_worker_alive=lambda pid, stamp: pid == 1 and stamp == 123))
+    monkeypatch.setattr(acks, "_capture_request", lambda *_: "demo-id")
+    with connect() as db:
+        yield db
+
+
 @pytest.mark.parametrize("text", [
     "תעשה לי מחקר על גיבוי קבצים מקומי",
     "תיצור לי סרטון על עצים",
@@ -392,7 +441,7 @@ def _request(text="Research three database engines and compare benchmarks"):
     "תבדוק את התהליך במשך 5 דקות",
     "1. Compare storage options\n2. Read the specs\n3. Write a report",
 ])
-def test_idle_long_work_is_rewritten_once_after_verified_capture(monkeypatch, text):
+def test_admitted_long_work_is_durable_after_verified_capture(monkeypatch, text, board):
     captured = []
 
     def capture(task, key):
@@ -401,19 +450,27 @@ def test_idle_long_work_is_rewritten_once_after_verified_capture(monkeypatch, te
 
     monkeypatch.setattr(acks, "_capture_request", capture)
     gateway = Gateway()
-    first, replay = _run(gateway, _request(text), _request(text))
-    assert first["action"] == "rewrite"
-    assert first["text"].startswith("/bg ") and first["text"].endswith(text)
-    assert "demo-id" in first["text"] and len(captured) == 1
+    event = _request(text)
+    assert asyncio.run(_admit(gateway, event)) is None
+    assert _run(gateway, event) == [None]
+    assert not captured  # no execution until the gateway admits this message
+    first = asyncio.run(_admit(gateway, event))
+    assert first["action"] == "handled" and "בתור" in first["reply"]
+    acks._candidates.clear()
+    _run(gateway, event)
+    assert asyncio.run(_admit(gateway, event)) == {"action": "handled"}
+    (body,) = board.execute("SELECT body FROM tasks").fetchone()
+    assert body.endswith(text) and "demo-id" in body and len(captured) == 1
     assert captured[0][0] == text and captured[0][1].startswith("wa-bg-")
-    assert replay["action"] == "skip"
+    assert board.execute("SELECT chat_id, delivery_mode FROM kanban_notify_subs").fetchall() == [
+        ("c1", "notify")]
     assert not gateway.adapter.sent
 
 
 @pytest.mark.parametrize("text", [
     "Check results in 2 steps", "Run the check for 2 minutes",
     "Check logs from the last 10 minutes", "תבדוק את זה במשך 5 דקות",
-    "Research this again", "What is research?", "מה המצב?",
+    "Research this again", "What is research?", "מה המצב עם ההזמנה?",
     "Research three options but do not run in the background",
     "תעשה מחקר על אחסון אבל לא ברקע",
     "1. Red\n2. Green\n3. Blue", "/bg research a topic", "/agents", "/btw hello",
@@ -428,7 +485,7 @@ def test_short_followups_and_explicit_commands_are_untouched(monkeypatch, text):
 
 @pytest.mark.parametrize("case", [
     "internal", "group", "busy", "unauthorized", "reply", "photo", "bot", "profile",
-    "literal", "no_id", "no_bg", "denied", "no_adapter",
+    "literal", "no_id", "no_bg", "denied", "no_adapter", "other_profile", "kanban_denied",
 ])
 def test_background_admission_guards(monkeypatch, case):
     gateway = Gateway(busy=case == "busy", authorized=case != "unauthorized")
@@ -458,10 +515,17 @@ def test_background_admission_guards(monkeypatch, case):
         gateway._slash_access_reply = denied
     elif case == "no_adapter":
         gateway.adapter = None
+    elif case == "other_profile":
+        gateway._kanban_notifier_profile = "secondary"
+    elif case == "kanban_denied":
+        async def deny_kanban(source, command, text):
+            return "denied" if command == "kanban" else None
+        gateway._slash_access_reply = deny_kanban
     assert _run(gateway, event) == [None]
+    assert not acks._candidates
 
 
-def test_slow_capture_does_not_block_chat_or_duplicate_work(monkeypatch):
+def test_slow_capture_does_not_block_chat_or_duplicate_work(monkeypatch, board):
     import threading
 
     started = threading.Event()
@@ -478,27 +542,155 @@ def test_slow_capture_does_not_block_chat_or_duplicate_work(monkeypatch):
     gateway = Gateway()
 
     async def check():
-        work = asyncio.create_task(acks.on_dispatch(_request(), gateway))
+        await acks.on_dispatch(_request(), gateway)
+        work = asyncio.create_task(_admit(gateway, _request()))
         try:
             assert await asyncio.to_thread(started.wait, 2)
             assert not work.done()
             assert await acks.on_dispatch(_event("/agents"), gateway) is None
-            assert await acks.on_dispatch(_event("מה המצב?"), gateway) is None
-            assert (await acks.on_dispatch(_request(), gateway))["action"] == "skip"
+            assert await acks.on_dispatch(_event("מה המצב?"), gateway) == _SKIP
+            assert await _admit(gateway, _request()) is None
         finally:
             release.set()
-        assert (await work)["action"] == "rewrite"
+        assert (await work)["action"] == "handled"
         assert len(calls) == 1
 
     asyncio.run(check())
 
 
-def test_failed_tracker_keeps_normal_dispatch(monkeypatch):
+def test_failed_tracker_keeps_normal_dispatch(monkeypatch, board):
     gateway = Gateway()
     monkeypatch.setattr(acks, "_capture_request", lambda *_: None)
     assert _run(gateway, _request()) == [None]
-    assert gateway.adapter.sent == [("c1", acks.START_TEXT)]
-    assert not acks._background_keys
+    assert not gateway.adapter.sent  # no false receipt before admission
+    assert asyncio.run(_admit(gateway, _request())) is None
+    assert not acks._candidates
+    assert not board.execute("SELECT * FROM tasks").fetchall()
+
+
+def test_concurrent_redelivery_has_one_card_and_one_notification_route(board):
+    gateway = Gateway()
+
+    async def attempt():
+        event = _request()
+        await acks.on_dispatch(event, gateway)
+        return await _admit(gateway, event)
+
+    async def race():
+        return await asyncio.gather(attempt(), attempt(), attempt())
+
+    replies = asyncio.run(race())
+    assert all(reply["action"] == "handled" for reply in replies)
+    assert sum("reply" in r for r in replies) == 1
+    assert board.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
+    assert board.execute("SELECT COUNT(*) FROM kanban_notify_subs").fetchone()[0] == 1
+
+
+def test_no_runnable_card_without_a_delivery_route(board):
+    gateway = Gateway()
+    board.execute("CREATE TRIGGER deny BEFORE INSERT ON kanban_notify_subs "
+                  "BEGIN SELECT RAISE(ABORT,'unavailable'); END")
+    _run(gateway, _request())
+    assert asyncio.run(_admit(gateway, _request())) is None
+    assert not board.execute("SELECT * FROM tasks").fetchall()
+
+
+@pytest.mark.parametrize("disabled", ["auto_subscribe_on_create", "dispatch_in_gateway", "notify_in_gateway"])
+def test_respect_kanban_opt_out(monkeypatch, board, disabled):
+    monkeypatch.setattr(sys.modules["hermes_cli.config"], "load_config", lambda: {"kanban": {disabled: False}})
+    gateway = Gateway()
+    _run(gateway, _request())
+    assert asyncio.run(_admit(gateway, _request())) is None
+    assert not board.execute("SELECT * FROM tasks").fetchall()
+
+
+def test_rejected_or_changed_admission_cannot_reroute_a_job(board):
+    gateway = Gateway()
+    event = _request()
+    _run(gateway, event)
+    event.text = "Research a different subject"
+    assert asyncio.run(_admit(gateway, event)) is None
+    assert not board.execute("SELECT * FROM tasks").fetchall()
+
+
+@pytest.mark.parametrize("state,pid,failures,expected", [
+    ("running", 1, 0, "פעילות"), ("running", 2, 0, "להתאוששות"),
+    ("running", None, 0, "בהפעלה"), ("ready", None, 1, "לניסיון חוזר"),
+    ("ready", None, 0, "בתור"), ("done", None, 0, "הסתיימה"), ("blocked", None, 1, "חסומות"),
+])
+def test_idle_status_uses_only_this_chats_persisted_jobs(board, state, pid, failures, expected):
+    gateway = Gateway()
+    _run(gateway, _request())
+    asyncio.run(_admit(gateway, _request()))
+    board.execute("INSERT INTO task_runs VALUES(1,?,123)", (pid,))
+    board.execute("UPDATE tasks SET current_run_id=1,status=?,consecutive_failures=?", (state, failures))
+    board.commit()
+    assert _run(gateway, _event("מה המצב?"), _event("status", chat="other")) == [_SKIP, _SKIP]
+    assert expected in gateway.adapter.sent[0][1]
+    assert "Research" not in gateway.adapter.sent[0][1]
+    assert "לא מצאתי" in gateway.adapter.sent[1][1]
+
+
+def test_busy_and_background_status_and_unconfirmed_idle_delivery(board):
+    gateway = Gateway()
+    _run(gateway, _request())
+    asyncio.run(_admit(gateway, _request()))
+    busy = Gateway(busy=True, agent=FakeAgent(summary={"current_tool": "search"}))
+    assert _run(busy, _event("status")) == [_SKIP]
+    assert all(word in busy.adapter.sent[0][1] for word in ("search", "בתור"))
+    acks._last_status_ack.clear()
+
+    async def failed(*_):
+        return SimpleNamespace(success=False)
+
+    gateway.adapter.send = failed
+    assert _run(gateway, _event("status")) == [None]
+    assert not acks._last_status_ack
+
+
+def test_whatsapp_overtakes_queued_workers_without_preempting_active_call(monkeypatch):
+    from local_model_router.service.fleet_manager import FleetQueue, identity_from_headers
+
+    middleware = {}
+    acks.register(SimpleNamespace(register_hook=lambda *_: None, register_middleware=middleware.__setitem__))
+    endpoint = "http://127.0.0.1:9000/harnesses/hermes/v1"
+    request = {"extra_headers": {"x-priority": "normal", "other": "kept"}}
+
+    def priority(platform, sid):
+        result = middleware["llm_request"](request=request, base_url=endpoint, platform=platform, session_id=sid)
+        headers = result["request"]["extra_headers"]
+        assert list(headers) == ["other", "X-Priority"] and headers["other"] == "kept"
+        assert "x-priority" in request["extra_headers"]
+        return identity_from_headers({k.lower(): v for k, v in headers.items()}).priority
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "synthetic")
+    low = priority("cli", "worker")
+    monkeypatch.delenv("HERMES_KANBAN_TASK")
+    assert low == priority("whatsapp", "bg_synthetic") == "low"
+    high = priority("whatsapp", "interactive")
+    assert high == "high"
+    assert acks.request_priority(request=request, base_url=endpoint + ".invalid", platform="whatsapp") is None
+
+    async def contended():
+        queue = FleetQueue(max_active=1, max_queue=3)
+        await queue.acquire(low)
+        order = []
+
+        async def waiter(label, tier):
+            await queue.acquire(tier)
+            order.append(label)
+            await queue.release()
+
+        pending = []
+        for label, tier in [("one", low), ("two", low), ("chat", high)]:
+            pending.append(asyncio.create_task(waiter(label, tier)))
+            await asyncio.sleep(0)
+        assert not order
+        await queue.release()
+        await asyncio.gather(*pending)
+        return order
+
+    assert asyncio.run(contended()) == ["chat", "one", "two"]
 
 
 def test_tracker_checks_receipt_key_and_keeps_text_off_argv(tmp_path, monkeypatch):

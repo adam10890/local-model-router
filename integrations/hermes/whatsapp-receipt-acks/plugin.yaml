@@ -1,6 +1,8 @@
 name: whatsapp-receipt-acks
-version: 0.3.0
-description: "WhatsApp receipts, scoped busy status and native background routing for self-contained long requests."
+version: 0.4.0
+description: "WhatsApp receipts, scoped background status, durable Hermes jobs and interactive priority."
 author: Adam Frantz
 provides_hooks:
   - pre_gateway_dispatch
+  - post_gateway_admission
+  - pre_tool_call
