@@ -9,6 +9,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
 import yaml
 from starlette.testclient import TestClient
 
@@ -852,6 +853,79 @@ def test_recent_session_query_and_picker_accept_iso_timestamps(tmp_path):
     assert warning is None
     assert [row["model"] for row in selected] == ["ornith"]
     assert pick_session_model(selected) == "ornith"
+
+
+def _session(model, at, source, **extra):
+    return {
+        "model": model,
+        "last_activity_at": at,
+        "ended_at": None,
+        "archived": 0,
+        "source": source,
+        **extra,
+    }
+
+
+@pytest.mark.parametrize("background", ["cron", "kanban", "subagent"])
+def test_interactive_session_outranks_newer_background_session(background):
+    rows = [_session("uncensored", 1, "whatsapp"), _session("ornith", 9, background)]
+    assert pick_session_model(rows) == "qwen38_27b"
+
+
+@pytest.mark.parametrize("source", [None, "", "desktop", "something-new"])
+def test_unknown_source_counts_as_interactive(source):
+    rows = [_session("uncensored", 1, source), _session("ornith", 9, "cron")]
+    assert pick_session_model(rows) == "qwen38_27b"
+
+
+@pytest.mark.parametrize(
+    "chat",
+    [
+        _session("some-cloud-model", 1, "whatsapp"),
+        _session("uncensored", 1, "whatsapp", ended_at=5),
+        _session("uncensored", 1, "whatsapp", archived=1),
+    ],
+)
+def test_background_session_chooses_when_no_eligible_chat(chat):
+    assert pick_session_model([chat, _session("ornith", 9, "cron")]) == "ornith"
+
+
+@pytest.mark.parametrize(
+    ("column_type", "with_source", "chat_age", "expected"),
+    [
+        ("REAL", True, 60, "qwen38_27b"),  # active chat wins
+        ("TEXT", True, 60, "qwen38_27b"),  # same on the ISO-timestamp query
+        ("REAL", True, 901, "ornith"),  # quiet chat leaves the window
+        ("REAL", False, 60, "ornith"),  # schema without source: recency only
+        ("TEXT", False, 60, "ornith"),
+    ],
+)
+def test_watcher_reads_source_from_hermes_db(
+    tmp_path, column_type, with_source, chat_age, expected
+):
+    watcher, _manager = _watcher(tmp_path)
+    now = time.time()
+
+    def stamp(at):
+        return at if column_type == "REAL" else datetime.fromtimestamp(at, timezone.utc).isoformat()
+
+    conn = sqlite3.connect(watcher.cfg.hermes_home / "state.db")
+    conn.execute(
+        f"CREATE TABLE sessions (model TEXT, model_config TEXT, last_activity_at {column_type}, "
+        f"started_at {column_type}, ended_at REAL, archived INTEGER"
+        + (", source TEXT)" if with_source else ")")
+    )
+    for model, at, source in (
+        ("uncensored", now - chat_age, "whatsapp"),
+        ("ornith", now - 1, "cron"),
+    ):
+        values = [model, None, stamp(at), stamp(at), None, 0] + ([source] if with_source else [])
+        conn.execute(f"INSERT INTO sessions VALUES ({','.join('?' * len(values))})", values)
+    conn.commit()
+    conn.close()
+
+    assert watcher.read_desired() == expected
+    assert watcher.warning is None
 
 
 def test_profile_reload_warning_survives_successful_session_read(tmp_path):
