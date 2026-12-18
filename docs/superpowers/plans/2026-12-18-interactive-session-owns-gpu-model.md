@@ -12,7 +12,7 @@
 
 ## Evidence
 
-- On 2026-12-16, 14:18 to 15:07 UTC, completed requests alternated between the two models 12 times. 391 Hermes requests were rejected with `gpu_swap_in_progress` and 198 completed. Rejections include client retries.
+- On 2026-12-16, 14:10 to 15:20 UTC, completed requests alternated between the two models 12 times. 391 Hermes requests were rejected with `gpu_swap_in_progress` and 198 completed. Rejections include client retries.
 - Two kinds of session overlapped: one WhatsApp chat on `uncensored`, and two `cron` sessions on `local`. Each new message made its own session the newest, so the desired model flipped.
 - Replaying those message timestamps (3-second poll, 900-second window) gives 58 changes of the desired model under today's rule and 0 under this one. Fewer real swaps happened because a swap in progress absorbs several changes.
 - This was one day and one `uncensored` chat. Scheduled jobs run daily, so it can recur whenever a chat selects a model other than the scheduled jobs' model.

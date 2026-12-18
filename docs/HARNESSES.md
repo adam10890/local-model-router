@@ -120,7 +120,8 @@ without changing the pinned model.
 
 For Hermes, keep three values separate in status and operator language:
 
-- `desired` is the profile selected by the newest recognized Hermes session.
+- `desired` is the profile selected by the newest recognized Hermes session;
+  interactive sessions outrank `cron`, `kanban` and `subagent` ones.
 - The connection pin is the model id requests on the Hermes URL resolve to;
   the watcher changes it in memory only after a verified load.
 - `loaded` is the GGUF identity proven by the current healthy process.

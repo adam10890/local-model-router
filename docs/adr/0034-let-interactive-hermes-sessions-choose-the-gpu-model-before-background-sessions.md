@@ -11,7 +11,7 @@ Amends [0015. Hermes session chooses the single GPU GGUF](0015-hermes-gpu-sessio
 
 ADR 0015 lets the newest recent Hermes session choose the single GPU model. It does not distinguish a person's chat from a scheduled job, although the Hermes session row records a `source`.
 
-On 2026-12-16 one WhatsApp chat on `uncensored` overlapped two `cron` sessions on `local`. Each new message made its own session the newest. Over 47 minutes completed requests alternated between the two models 12 times, 391 requests were rejected with `gpu_swap_in_progress` (client retries included), and 198 completed. Replaying those message timestamps gives 58 changes of the desired model under the recency rule and none when interactive sessions rank first.
+On 2026-12-16 one WhatsApp chat on `uncensored` overlapped two `cron` sessions on `local`. Each new message made its own session the newest. Between 14:10 and 15:20 UTC completed requests alternated between the two models 12 times, 391 requests were rejected with `gpu_swap_in_progress` (client retries included), and 198 completed. Replaying those message timestamps gives 58 changes of the desired model under the recency rule and none when interactive sessions rank first.
 
 A chat on the same model as the jobs is unaffected. The change is a ranking rule with no stored state, so it is reversible by reverting the code.
 
@@ -30,7 +30,7 @@ Positive: a scheduled or background job no longer replaces the model during an a
 
 Negative: while a chat is active, a background job runs on the loaded model even if it asked for another one. A job that asked for `local` can run on `uncensored`, where the connection's `uncensored_tool_allowlist` may leave it fewer tools.
 
-Neutral / follow-up: two interactive chats on different models can still alternate. Confirm with `tests/test_hermes_model_watcher.py` and the live check D7 in `docs/dev-debt.md`. Review trigger: an observed alternation between two interactive sessions, or a background job that must not run on the chat's model.
+Neutral / follow-up: two sessions that both count as interactive can still alternate on different models. That includes unattended `oneshot`, `tool` and `a2a` runs. Confirm with `tests/test_hermes_model_watcher.py` and the live check D7 in `docs/dev-debt.md`. Review trigger: an observed alternation between two interactive sessions, or a background job that must not run on the chat's model.
 
 ## Change History
 

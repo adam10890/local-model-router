@@ -77,7 +77,8 @@ Notes:
   changes in memory only after the selected profile has loaded successfully;
   normal swaps do not rewrite `conf/harnesses.yaml`.
 - The newest recognized open, non-archived session active in the last 15
-  minutes determines `desired`. With no recent session, Imperium keeps a
+  minutes determines `desired`. Interactive sessions outrank `cron`, `kanban`
+  and `subagent` ones. With no recent session, Imperium keeps a
   healthy loaded model; on a cold start it uses the profile default.
 - Set `context_length` to `effective_n_ctx` observed in `/ui/status` or the
   Hermes connection's `/v1/models` metadata. Imperium first attempts a
