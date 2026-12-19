@@ -4,6 +4,12 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Scheduled, Kanban and subagent Hermes sessions no longer replace the GPU
+  model while an interactive chat is active. They choose the model only when no
+  interactive session is eligible. Package version `0.27.4`.
+
 ### Changed
 
 - WhatsApp receipts 0.4.0 use Hermes Kanban for recoverable automatic

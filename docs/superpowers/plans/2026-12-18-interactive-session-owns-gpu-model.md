@@ -133,7 +133,7 @@ Expected: all pass.
 ### Task 2: Record the decision and ship
 
 **Files:**
-- Create: a Proposed ADR through `tools/adr.py`, and `changes/94-interactive-session-owns-gpu.md`
+- Create: a Proposed ADR through `tools/adr.py`, and `changes/95-interactive-session-owns-gpu.md`
 - Modify: `local_model_router/service/AGENTS.md` (the `hermes_model_watcher.py` bullet), `docs/dev-debt.md`
 
 **Interfaces:**
