@@ -18,7 +18,7 @@
 | 0012 | [Hot/cold policy doc started](0012-hot-cold-policy-doc.md) | Accepted |  |
 | 0013 | [Executor trust ladder](0013-executor-trust-ladder.md) | Accepted |  |
 | 0014 | [Cloud models get requirements, not purpose](0014-cloud-task-disclosure.md) | Accepted |  |
-| 0015 | [Hermes session chooses the single GPU GGUF](0015-hermes-gpu-session-swap.md) | Accepted |  |
+| 0015 | [Hermes session chooses the single GPU GGUF](0015-hermes-gpu-session-swap.md) | Accepted Amended by [0034](0034-let-interactive-hermes-sessions-choose-the-gpu-model-before-background-sessions.md) |  |
 | 0016 | [Use adr-steward to maintain the decision log](0016-use-adr-steward-to-maintain-the-decision-log.md) | Accepted 2026-11-23 (v1.0) | 2026-11-10 |
 | 0017 | [Task ownership: commitments for intent, executors for execution state](0017-task-ownership-commitments-for-intent-executors-for-execution-state.md) | Accepted 2026-11-23 (v1.0) | 2026-11-23 |
 | 0018 | [Scope Hermes Studio lease routing to the GPU slot](0018-scope-hermes-studio-lease-routing-to-the-gpu-slot.md) | Proposed | 2026-11-23 |
@@ -37,3 +37,4 @@
 | 0031 | [Order waiting requests by predicted work only after a replay shows a gain](0031-order-waiting-requests-by-predicted-work-after-replay.md) | Proposed Amends [0025](0025-live-capacity-admission.md) | 2026-12-13 |
 | 0032 | [Require measured end-to-end gains before automatic Pi fanout](0032-require-measured-end-to-end-gains-before-automatic-pi-fanout.md) | Proposed | 2026-12-14 |
 | 0033 | [Recover automatic WhatsApp work with Hermes Kanban](0033-recover-automatic-whatsapp-work-with-hermes-kanban.md) | Proposed | 2026-12-17 |
+| 0034 | [Let interactive Hermes sessions choose the GPU model before background sessions](0034-let-interactive-hermes-sessions-choose-the-gpu-model-before-background-sessions.md) | Accepted 2026-12-19 (v1.0) Amends [0015](0015-hermes-gpu-session-swap.md) | 2026-12-18 |

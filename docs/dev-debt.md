@@ -168,6 +168,21 @@ The rule that makes every agent read and pay this ledger lives in the root
   5. Pass: the Now page says Hermes moved to the CPU for the fanout while it
      runs, and the change is gone after `T_cool`.
 
+### D7. A scheduled job during a chat on another GPU model
+
+- **Owed by:** the interactive-first GPU model selection change (ADR 0034).
+- **Why open:** the ranking was checked with hermetic tests and a replay of
+  recorded message times. No live router ran it.
+- **Needs:** the operator machine with this change deployed, Hermes on
+  WhatsApp, and both GPU profiles available.
+- **Check:**
+  1. Select `uncensored` in a WhatsApp test chat and wait until the Hermes GPU
+     status shows it as `loaded`. Then start a harmless scheduled job that
+     asks for `local`. Pass: `load_generation` in the Hermes
+     GPU status does not change while the job runs, and the chat gets a reply.
+  2. Leave the chat quiet for over 15 minutes and start the job again. Pass:
+     `local` loads once.
+
 ## Paid
 
 None yet.

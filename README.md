@@ -302,7 +302,8 @@ and default output budget. No current profile loads an mmproj, so the
 configuration reports `supports_vision: false`.
 
 The watcher follows the newest open, non-archived Hermes session active in the
-last 15 minutes. With no recent session it keeps a healthy loaded model; on a
+last 15 minutes. A `cron`, `kanban` or `subagent` session counts only when no
+interactive session qualifies. With no recent session it keeps a healthy loaded model; on a
 cold start it uses the configured default profile. A swap closes the slot to
 new work, returns OpenAI-compatible `503 gpu_swap_in_progress` responses with
 `Retry-After`, and lets existing non-streaming or streaming responses finish.

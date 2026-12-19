@@ -29,6 +29,8 @@ point: `__main__.py` (`python -m local_model_router`).
   upstream streaming responses without storing content or prompts.
 - `hermes_model_watcher.py` manages single-GPU slot swaps and opt-in bounded
   swap waiting (`IMPERIUM_SWAP_WAIT_SECONDS`).
+  The newest recent interactive Hermes session chooses the model. `cron`,
+  `kanban` and `subagent` sessions choose only when no interactive one is eligible.
 - `harness_triggers.py` owns the in-memory `HarnessTriggerController` and
   `conf/triggers.yaml` policy (`GET /fleet/triggers`, `POST /fleet/triggers/event`).
 - `routing_intent.py` owns the Agent Client Contract schema and policy.

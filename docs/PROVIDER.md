@@ -434,7 +434,9 @@ profile when nothing is loaded. The session follower still treats the name
 
 The watcher reads Hermes SQLite in read-only mode and considers at most 32
 open, non-archived sessions whose `COALESCE(last_activity_at, started_at)` is
-within 15 minutes. The newest recognized selection wins. With no recent
+within 15 minutes. The newest recognized selection wins,
+but `cron`, `kanban` and `subagent` sessions count only when no interactive
+session qualifies. With no recent
 selection, a healthy model stays loaded; a cold slot uses `default_profile`.
 A read error is a warning and does not evict a healthy model.
 

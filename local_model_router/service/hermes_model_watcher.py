@@ -165,12 +165,21 @@ def decide_swap(desired: Optional[str], loaded: Optional[str], swapping: bool) -
     return "swap"
 
 
+# Work nobody is waiting on in a chat. Any other source counts as interactive.
+BACKGROUND_SESSION_SOURCES = frozenset({"cron", "kanban", "subagent"})
+
+
 def pick_session_model(rows: list[dict[str, Any]]) -> Optional[str]:
-    """Return the newest open, non-archived session with a local GPU model."""
+    """Return the local GPU model of the newest open, non-archived session.
+
+    Interactive sessions outrank background ones, so a scheduled job cannot
+    swap the model out from under an active chat.
+    """
     ranked = sorted(
         rows,
-        key=lambda row: _timestamp_epoch(
-            row.get("last_activity_at") or row.get("started_at")
+        key=lambda row: (
+            row.get("source") not in BACKGROUND_SESSION_SOURCES,
+            _timestamp_epoch(row.get("last_activity_at") or row.get("started_at")),
         ),
         reverse=True,
     )
@@ -584,9 +593,12 @@ def _read_sessions(
             any(token in declared for token in ("INT", "REAL", "NUM", "FLOAT", "DOUBLE"))
             for declared in timestamp_types
         )
+        source = "source" if "source" in columns else "NULL AS source"
+        # ponytail: newest 32 rows; a chat hidden behind 32 newer jobs in
+        # 15 minutes loses. Rank in SQL if that happens.
         if numeric_schema:
             rows = conn.execute(
-                "SELECT model, model_config, last_activity_at, started_at, ended_at, archived "
+                f"SELECT model, model_config, last_activity_at, started_at, ended_at, archived, {source} "
                 "FROM sessions WHERE ended_at IS NULL AND archived=0 "
                 "AND COALESCE(last_activity_at, started_at) >= ? "
                 "ORDER BY COALESCE(last_activity_at, started_at) DESC LIMIT ?",
@@ -601,7 +613,7 @@ def _read_sessions(
                 f"ELSE (julianday({timestamp}) - 2440587.5) * 86400.0 END"
             )
             rows = conn.execute(
-                "SELECT model, model_config, last_activity_at, started_at, ended_at, archived "
+                f"SELECT model, model_config, last_activity_at, started_at, ended_at, archived, {source} "
                 "FROM sessions WHERE ended_at IS NULL AND archived=0 "
                 f"AND {epoch} >= ? ORDER BY {epoch} DESC LIMIT ?",
                 (since, limit),

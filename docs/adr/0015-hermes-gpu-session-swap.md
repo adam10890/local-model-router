@@ -3,6 +3,7 @@
 ## Status
 
 Accepted
+Amended by [0034. Let interactive Hermes sessions choose the GPU model before background sessions](0034-let-interactive-hermes-sessions-choose-the-gpu-model-before-background-sessions.md)
 
 ## Context
 
@@ -95,3 +96,9 @@ is loaded, it uses the configured default profile.
   they are not current `slot_chat` operating instructions.
 
 Negative: the card has a no-model window while the replacement or the restore loads, and interactive chat is down until that finishes.
+
+## Change History
+
+| Version | Date | Author | Change |
+|---|---|---|---|
+| - | 2026-12-19 | agent | Amended by 0034 |
