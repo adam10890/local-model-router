@@ -96,3 +96,8 @@ output/
 .coverage
 .coverage.*
 htmlcov/
+
+# Task eval: real task files and results hold private data
+evals/*.jsonl
+!evals/*.example.jsonl
+evals/results/
