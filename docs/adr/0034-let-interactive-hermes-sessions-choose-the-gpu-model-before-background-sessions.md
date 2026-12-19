@@ -4,7 +4,7 @@ Date: 2026-12-18
 
 ## Status
 
-Proposed
+Accepted 2026-12-19 (v1.0)
 Amends [0015. Hermes session chooses the single GPU GGUF](0015-hermes-gpu-session-swap.md)
 
 ## Context
@@ -37,3 +37,4 @@ Neutral / follow-up: two sessions that both count as interactive can still alter
 | Version | Date | Author | Change |
 |---|---|---|---|
 | 0.1 | 2026-12-18 | agent | Initial proposal |
+| 1.0 | 2026-12-19 | agent | Accepted |
